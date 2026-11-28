@@ -1,4 +1,4 @@
-package com.example.auth.service;
+package com.example.auth.service.user;
 
 import com.example.auth.dto.user.PrivacySettingRequest;
 import com.example.auth.entity.AuthUser;
@@ -7,6 +7,7 @@ import com.example.auth.repository.AuthNoteRepository;
 import com.example.auth.repository.AuthRefreshTokenRepository;
 import com.example.auth.repository.AuthUserRepository;
 import com.example.auth.repository.AuthUserRoleRepository;
+import com.example.auth.service.UserService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;

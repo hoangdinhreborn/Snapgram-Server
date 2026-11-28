@@ -1,18 +1,24 @@
-package com.example.auth.service;
+package com.example.auth.service.verification;
 
 import com.example.auth.config.TurnstileProperties;
 import com.example.auth.dto.auth.TurnstileVerifyResponse;
 import com.example.auth.exception.InvalidTurnstileException;
+import com.example.auth.service.TurnstileVerificationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.http.MediaType;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 
 import java.util.Collections;
 import java.util.List;
@@ -199,5 +205,91 @@ class TurnstileVerificationServiceTest {
 
         assertThatCode(() -> service.verify("valid-token", "signup", "127.0.0.1"))
                 .doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = " ")
+    void acceptsBoundaryLengthAndOmitsMissingClientIp(String clientIp) {
+        var service = new TurnstileVerificationService(defaultProperties, restClient);
+        mockSiteverifyResponse(TurnstileVerifyResponse.builder().success(true).hostname("localhost").build());
+        String token = "a".repeat(2048);
+
+        service.verify(token, null, clientIp);
+
+        verify(requestBodyUriSpec).uri(defaultProperties.verifyUrl());
+        verify(requestBodySpec).contentType(MediaType.APPLICATION_FORM_URLENCODED);
+        verify(requestBodySpec).body(argThat((Object argument) ->
+                argument instanceof MultiValueMap<?, ?> form
+                        && List.of(defaultProperties.secret()).equals(form.get("secret"))
+                        && List.of(token).equals(form.get("response"))
+                        && !form.containsKey("remoteip")));
+    }
+
+    @Test
+    void rejectsMissingSecretBeforeCallingProvider() {
+        var properties = new TurnstileProperties(null, List.of("localhost"),
+                defaultProperties.verifyUrl(), true, 10);
+        var service = new TurnstileVerificationService(properties, restClient);
+
+        assertThatThrownBy(() -> service.verify("valid-token", "signup", null))
+                .isInstanceOf(InvalidTurnstileException.class).hasMessageContaining("not configured properly");
+
+        verifyNoInteractions(restClient);
+    }
+
+    @Test
+    void rejectsEmptyProviderBody() {
+        var service = new TurnstileVerificationService(defaultProperties, restClient);
+        mockSiteverifyResponse(null);
+
+        assertThatThrownBy(() -> service.verify("valid-token", "signup", null))
+                .isInstanceOf(InvalidTurnstileException.class)
+                .hasMessage("Security check failed. Please refresh and try again.");
+    }
+
+    @Test
+    void wrapsProviderTransportFailureAndPreservesTheCause() {
+        var service = new TurnstileVerificationService(defaultProperties, restClient);
+        var failure = new RestClientException("Provider unavailable");
+        when(restClient.post()).thenThrow(failure);
+
+        assertThatThrownBy(() -> service.verify("valid-token", "signup", null))
+                .isInstanceOf(InvalidTurnstileException.class)
+                .hasMessage("Failed to verify security challenge with Cloudflare Turnstile")
+                .hasCause(failure);
+    }
+
+    @Test
+    void rejectsMissingHostnameOnOrdinaryProviderSuccess() {
+        var service = new TurnstileVerificationService(defaultProperties, restClient);
+        mockSiteverifyResponse(TurnstileVerifyResponse.builder().success(true).action("signup")
+                .metadata(TurnstileVerifyResponse.Metadata.builder().resultWithTestingKey(false).build())
+                .build());
+
+        assertThatThrownBy(() -> service.verify("valid-token", "signup", null))
+                .isInstanceOf(InvalidTurnstileException.class).hasMessageContaining("origin hostname not allowed");
+    }
+
+    @Test
+    void acceptsSuccessfulProviderTestingResponseAndSendsClientIp() {
+        var service = new TurnstileVerificationService(defaultProperties, restClient);
+        mockSiteverifyResponse(TurnstileVerifyResponse.builder().success(true).action("signup")
+                .hostname("localhost")
+                .metadata(TurnstileVerifyResponse.Metadata.builder().resultWithTestingKey(true).build())
+                .build());
+
+        service.verify("valid-token", "signup", "192.0.2.19");
+
+        verify(requestBodySpec).body(argThat((Object argument) ->
+                argument instanceof MultiValueMap<?, ?> form && List.of("192.0.2.19").equals(form.get("remoteip"))));
+    }
+
+    @Test
+    void defaultClientCanBeConstructedForDisabledVerification() {
+        var properties = new TurnstileProperties(null, null, null, false, 0);
+        var service = new TurnstileVerificationService(properties);
+
+        assertThatCode(() -> service.verify(null, null, null)).doesNotThrowAnyException();
     }
 }

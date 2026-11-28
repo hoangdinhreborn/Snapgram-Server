@@ -1,4 +1,4 @@
-package com.example.auth.service;
+package com.example.auth.service.user;
 
 import com.example.auth.dto.user.UserProfileResponse;
 import com.example.auth.dto.user.UserSummaryDto;
@@ -6,6 +6,7 @@ import com.example.auth.entity.AuthUser;
 import com.example.auth.entity.Role;
 import com.example.auth.exception.UserNotFoundException;
 import com.example.auth.repository.*;
+import com.example.auth.service.UserService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;

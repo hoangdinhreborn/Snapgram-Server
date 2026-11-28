@@ -3,6 +3,7 @@ package com.example.auth.service;
 import com.example.auth.dto.auth.ForgotPasswordRequest;
 import com.example.auth.dto.auth.ResetPasswordRequest;
 import com.example.auth.entity.AuthPasswordReset;
+import com.example.auth.entity.AuthRefreshToken;
 import com.example.auth.entity.AuthUser;
 import com.example.auth.exception.InvalidCredentialsException;
 import com.example.auth.repository.AuthPasswordResetRepository;
@@ -19,6 +20,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -150,5 +152,124 @@ class PasswordResetServiceTest {
                 .hasMessageContaining("must differ from the current password");
 
         verify(refreshTokenRepository, never()).findActiveByUserId(any());
+    }
+
+    @Test
+    void normalizesEmailAndStoresOnlyTokenDigestWithAuditMetadata() {
+        var request = new ForgotPasswordRequest();
+        request.setEmail("USER@SNAPGRAM.COM");
+        when(userRepository.findByEmail("user@snapgram.com")).thenReturn(Optional.of(testUser));
+        Instant before = Instant.now();
+
+        passwordResetService.requestReset(request, "192.0.2.19");
+
+        Instant after = Instant.now();
+        var reset = ArgumentCaptor.forClass(AuthPasswordReset.class);
+        var rawToken = ArgumentCaptor.forClass(String.class);
+        var order = inOrder(resetRepository, mailService);
+        order.verify(resetRepository).invalidateActiveTokens(eq(userId), any(Instant.class));
+        order.verify(resetRepository).save(reset.capture());
+        order.verify(mailService).sendPasswordResetEmail(eq("user@snapgram.com"), rawToken.capture());
+        assertThat(java.util.Base64.getUrlDecoder().decode(rawToken.getValue())).hasSize(32);
+        assertThat(reset.getValue().getTokenHash()).isEqualTo(PasswordResetService.sha256(rawToken.getValue()))
+                .isNotEqualTo(rawToken.getValue());
+        assertThat(reset.getValue().getUserId()).isEqualTo(userId);
+        assertThat(reset.getValue().getIpAddress()).isEqualTo("192.0.2.19");
+        assertThat(reset.getValue().getExpiresAt()).isBetween(before.plusSeconds(900), after.plusSeconds(900));
+    }
+
+    @Test
+    void unknownTokenDoesNotLoadUserOrChangeCredentials() {
+        assertResetRejected("Invalid or expired reset token");
+
+        verifyNoInteractions(userRepository);
+    }
+
+    @Test
+    void usedTokenDoesNotLoadUserOrChangeCredentials() {
+        givenResetRecord().setUsedAt(Instant.now());
+
+        assertResetRejected("Reset token has already been used");
+
+        verifyNoInteractions(userRepository);
+    }
+
+    @Test
+    void expiredTokenDoesNotLoadUserOrChangeCredentials() {
+        givenResetRecord().setExpiresAt(Instant.now().minusSeconds(60));
+
+        assertResetRejected("Reset token has expired");
+
+        verifyNoInteractions(userRepository);
+    }
+
+    @Test
+    void validTokenForMissingUserIsNotConsumed() {
+        AuthPasswordReset reset = givenResetRecord();
+
+        assertResetRejected("User not found");
+
+        assertThat(reset.getUsedAt()).isNull();
+        verify(userRepository).findById(userId);
+    }
+
+    @Test
+    void validResetRevokesEveryActiveSessionAfterSavingCredentialsAndConsumingToken() {
+        AuthPasswordReset reset = givenResetRecord();
+        when(userRepository.findById(userId)).thenReturn(Optional.of(testUser));
+        when(passwordEncoder.encode("new-secure-password")).thenReturn("new-hash");
+        var first = new AuthRefreshToken();
+        var second = new AuthRefreshToken();
+        when(refreshTokenRepository.findActiveByUserId(userId)).thenReturn(List.of(first, second));
+        Instant before = Instant.now();
+
+        passwordResetService.resetPassword(resetRequest());
+
+        Instant after = Instant.now();
+        assertThat(testUser.getPasswordHash()).isEqualTo("new-hash");
+        assertThat(reset.getUsedAt()).isBetween(before, after);
+        assertThat(first.getRevokedAt()).isBetween(reset.getUsedAt(), after);
+        assertThat(second.getRevokedAt()).isEqualTo(first.getRevokedAt());
+        var order = inOrder(userRepository, resetRepository, refreshTokenRepository);
+        order.verify(userRepository).save(testUser);
+        order.verify(resetRepository).save(reset);
+        order.verify(refreshTokenRepository).findActiveByUserId(userId);
+        order.verify(refreshTokenRepository).save(same(first));
+        order.verify(refreshTokenRepository).save(same(second));
+    }
+
+    @Test
+    void cleanupPassesCurrentCutoffToResetRepository() {
+        Instant before = Instant.now();
+
+        passwordResetService.deleteExpiredTokens();
+
+        Instant after = Instant.now();
+        var cutoff = ArgumentCaptor.forClass(Instant.class);
+        verify(resetRepository).deleteExpired(cutoff.capture());
+        assertThat(cutoff.getValue()).isBetween(before, after);
+    }
+
+    private void assertResetRejected(String reason) {
+        assertThatThrownBy(() -> passwordResetService.resetPassword(resetRequest()))
+                .isInstanceOf(InvalidCredentialsException.class).hasMessage(reason);
+        verify(resetRepository, never()).save(any());
+        verifyNoInteractions(passwordEncoder, refreshTokenRepository);
+    }
+
+    private AuthPasswordReset givenResetRecord() {
+        var reset = new AuthPasswordReset();
+        reset.setUserId(userId);
+        reset.setExpiresAt(Instant.now().plusSeconds(600));
+        when(resetRepository.findByTokenHash(PasswordResetService.sha256(resetRequest().getToken())))
+                .thenReturn(Optional.of(reset));
+        return reset;
+    }
+
+    private static ResetPasswordRequest resetRequest() {
+        var request = new ResetPasswordRequest();
+        request.setToken("issued-token");
+        request.setNewPassword("new-secure-password");
+        return request;
     }
 }
