@@ -11,6 +11,7 @@ import dev.samstevens.totp.exceptions.QrGenerationException;
 import dev.samstevens.totp.qr.QrData;
 import dev.samstevens.totp.qr.ZxingPngQrGenerator;
 import dev.samstevens.totp.time.SystemTimeProvider;
+import org.apache.commons.codec.binary.Base32;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -22,6 +23,7 @@ import org.mockito.MockedConstruction;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Optional;
 import java.util.UUID;
@@ -35,7 +37,9 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 class TwoFaServiceTest {
     private static final UUID USER_ID = UUID.fromString("83e474f1-e8b2-46dc-80bf-845a3d79a86a");
-    private static final String SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    // Public RFC 6238 Appendix B SHA-1 test vector, encoded in Base32 for the TOTP library.
+    private static final String RFC_TOTP_TEST_KEY = new Base32()
+            .encodeToString("1234567890".repeat(2).getBytes(StandardCharsets.US_ASCII));
     private static final String VALID_TOTP = "287082";
     private static final String BACKUP = "A1B2-C3D4";
 
@@ -96,7 +100,7 @@ class TwoFaServiceTest {
     @Test
     void enableStoresEncodedBackupCodesAndReturnsTheOriginalCodes() {
         givenUser();
-        user.setTotpSecret(SECRET);
+        user.setTotpSecret(RFC_TOTP_TEST_KEY);
         when(encoder.encode(anyString())).thenAnswer(call -> "hash:" + call.getArgument(0));
 
         try (var clock = fixedTotpClock()) {
@@ -130,7 +134,7 @@ class TwoFaServiceTest {
     @Test
     void enableRejectsAnIncorrectTotp() {
         givenUser();
-        user.setTotpSecret(SECRET);
+        user.setTotpSecret(RFC_TOTP_TEST_KEY);
         try (var clock = fixedTotpClock()) {
             assertThatThrownBy(() -> service.enable(USER_ID, enableRequest("000000")))
                     .isInstanceOf(TwoFaException.class).hasMessage("Invalid TOTP code");
@@ -183,7 +187,7 @@ class TwoFaServiceTest {
                 .isInstanceOf(TwoFaException.class).hasMessage("Invalid TOTP code or backup code");
 
         assertThat(user.isTwoFaEnabled()).isTrue();
-        assertThat(user.getTotpSecret()).isEqualTo(SECRET);
+        assertThat(user.getTotpSecret()).isEqualTo(RFC_TOTP_TEST_KEY);
         assertThat(user.getBackupCodesHash()).isEqualTo("hash");
         verifyNoInteractions(encoder);
         verify(users, never()).save(any());
@@ -191,7 +195,7 @@ class TwoFaServiceTest {
 
     @Test
     void verifyForLoginChecksTheCurrentTotp() {
-        user.setTotpSecret(SECRET);
+        user.setTotpSecret(RFC_TOTP_TEST_KEY);
         try (var clock = fixedTotpClock()) {
             assertThat(service.verifyForLogin(user, VALID_TOTP)).isTrue();
             assertThat(service.verifyForLogin(user, "000000")).isFalse();
@@ -231,7 +235,7 @@ class TwoFaServiceTest {
     private void givenEnabledUser() {
         givenUser();
         user.setTwoFaEnabled(true);
-        user.setTotpSecret(SECRET);
+        user.setTotpSecret(RFC_TOTP_TEST_KEY);
         user.setBackupCodesHash("hash");
     }
 
