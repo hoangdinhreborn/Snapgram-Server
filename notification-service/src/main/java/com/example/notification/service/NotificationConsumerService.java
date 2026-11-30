@@ -164,6 +164,9 @@ public class NotificationConsumerService {
         UUID userId = UUID.fromString(event.getTargetUserId());
         UUID postId = UUID.fromString(event.getPostId());
 
+        if (actorId.equals(userId) && "LIKE".equalsIgnoreCase(event.getType())) {
+            return; // Keep the interaction itself, without creating or updating a notification.
+        }
         if (authServiceClient.isMutuallyBlocked(actorId, userId)) {
             log.debug("Skipping interaction notification: actor {} and user {} are mutually blocked", actorId, userId);
             return;
@@ -329,24 +332,21 @@ public class NotificationConsumerService {
         UUID authorId = UUID.fromString(event.getAuthorId());
         UUID postId = UUID.fromString(event.getPostId());
 
-        if (authServiceClient.isMutuallyBlocked(authorId, userId)) {
-            log.debug("Skipping mention notification: author {} and user {} are mutually blocked", authorId, userId);
+        if (authorId.equals(userId) || authServiceClient.isMutuallyBlocked(authorId, userId)) {
             return;
         }
 
-        String payload;
-        try {
-            payload = objectMapper.writeValueAsString(Map.of(
-                    "postId", postId.toString(),
-                    "authorId", authorId.toString(),
-                    "message", "đã nhắc đến bạn trong một bài viết",
-                    "createdAt", event.getCreatedAt() == null
-                            ? Instant.now().toString()
-                            : event.getCreatedAt().toString()
-            ));
-        } catch (JsonProcessingException e) {
-            payload = "{}";
+        Map<String, Object> details = new HashMap<>();
+        details.put("postId", postId.toString());
+        details.put("authorId", authorId.toString());
+        details.put("createdAt", (event.getCreatedAt() == null ? Instant.now() : event.getCreatedAt()).toString());
+        if (event.getCommentId() != null) {
+            details.put("commentId", UUID.fromString(event.getCommentId()).toString());
+            details.put("message", "đã nhắc đến bạn trong một bình luận");
+        } else {
+            details.put("message", "đã nhắc đến bạn trong một bài viết");
         }
+        String payload = serializePayload(details);
 
         Notification notification = new Notification();
         notification.setUserId(userId);

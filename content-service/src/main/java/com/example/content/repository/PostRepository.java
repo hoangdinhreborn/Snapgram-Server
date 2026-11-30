@@ -6,6 +6,8 @@ import com.example.content.entity.Visibility;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -17,6 +19,10 @@ import java.util.UUID;
 public interface PostRepository extends JpaRepository<Post, UUID> {
 
     Optional<Post> findByIdAndStatusNot(UUID id, PostStatus status);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM Post p WHERE p.id = :id AND p.status <> :status")
+    Optional<Post> findForUpdate(@Param("id") UUID id, @Param("status") PostStatus status);
 
     Page<Post> findByAuthorIdAndStatusNotOrderByCreatedAtDesc(UUID authorId, PostStatus status, Pageable pageable);
 

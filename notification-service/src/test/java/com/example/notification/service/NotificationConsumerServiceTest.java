@@ -155,6 +155,47 @@ class NotificationConsumerServiceTest {
         }
 
     @Test
+    void selfLikeDoesNotTouchGroupsOrQueuePush() {
+        UUID authorId = UUID.randomUUID();
+        newConsumer().handleLikeEvent(interaction(authorId, authorId, UUID.randomUUID(), "LIKE"));
+        Mockito.verifyNoInteractions(notificationRepository, pushOutboxRepository);
+    }
+
+    @Test
+    void commentMentionLinksToPostAndIncludesCommentContext() throws Exception {
+        UUID post = UUID.randomUUID();
+        UUID comment = UUID.randomUUID();
+        when(notificationRepository.save(any(Notification.class))).thenAnswer(call -> call.getArgument(0));
+        newConsumer().handleMentionEvent(MentionEvent.builder()
+                .authorId(UUID.randomUUID().toString()).mentionedUserId(UUID.randomUUID().toString())
+                .postId(post.toString()).commentId(comment.toString()).build());
+
+        ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+        verify(notificationRepository).save(captor.capture());
+        Notification saved = captor.getValue();
+        assertThat(saved.getTargetType()).isEqualTo("POST");
+        assertThat(saved.getTargetId()).isEqualTo(post.toString());
+        var payload = new ObjectMapper().readTree(saved.getPayload());
+        assertThat(payload.path("commentId").asText()).isEqualTo(comment.toString());
+        assertThat(payload.path("message").asText()).contains("bình luận");
+        verify(pushOutboxRepository).save(any(NotificationPushOutbox.class));
+    }
+
+    @Test
+    void selfAndBlockedMentionsDoNotQueuePush() {
+        UUID author = UUID.randomUUID();
+        UUID blocked = UUID.randomUUID();
+        String post = UUID.randomUUID().toString();
+        when(authServiceClient.isMutuallyBlocked(author, blocked)).thenReturn(true);
+        var consumer = newConsumer();
+        for (UUID recipient : List.of(author, blocked)) {
+            consumer.handleMentionEvent(MentionEvent.builder().postId(post)
+                    .authorId(author.toString()).mentionedUserId(recipient.toString()).build());
+        }
+        Mockito.verifyNoInteractions(notificationRepository, pushOutboxRepository);
+    }
+
+    @Test
     void shouldAggregateLikeNotificationsFromDifferentActors() {
         notificationConsumerService = newConsumer();
         UUID recipientId = UUID.randomUUID();

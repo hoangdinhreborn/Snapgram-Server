@@ -108,6 +108,25 @@ class UserServiceRoleFilterTest {
     }
 
     @Test
+    void resolveMentionsUsesExactNamesAndFiltersBothSources() {
+        UUID viewer = UUID.randomUUID();
+        AuthUser alice = createTestUser(UUID.randomUUID(), "Alice", Role.USER, false);
+        AuthUser blocked = createTestUser(UUID.randomUUID(), "blocked", Role.USER, false);
+        AuthUser banned = createTestUser(UUID.randomUUID(), "banned", Role.USER, true);
+        AuthUser staff = createTestUser(UUID.randomUUID(), "staff", Role.USER, false);
+        AuthUser legacy = createTestUser(UUID.randomUUID(), "legacy", Role.USER, false);
+        var names = List.of("Alice", "alice", "blocked", "banned", "staff", "missing");
+        var ids = List.of(alice.getId(), viewer, legacy.getId());
+        when(userRepository.findByUsernameIn(names)).thenReturn(List.of(alice, blocked, banned, staff));
+        when(userRepository.findAllById(ids)).thenReturn(List.of(alice, legacy, createTestUser(viewer, "viewer", Role.USER, false)));
+        when(userRoleRepository.findNonStandardRoleUserIds()).thenReturn(List.of(staff.getId()));
+        when(blockRepository.findMutualBlockedUserIds(viewer)).thenReturn(List.of(blocked.getId()));
+
+        assertThat(userService.resolveMentions(viewer, names, ids))
+                .extracting(UserSummaryDto::getUsername).containsExactly("Alice", "legacy");
+    }
+
+    @Test
     @DisplayName("getPublicProfile for ADMIN target viewed by another user should throw UserNotFoundException")
     void getPublicProfile_AdminTarget_ViewedByOther_ShouldThrowNotFound() {
         UUID viewerId = UUID.randomUUID();
