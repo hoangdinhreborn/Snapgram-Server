@@ -233,7 +233,7 @@ class NotificationConsumerServiceTest {
     }
 
     @Test
-    void shouldNotifyFolloweeOnlyForAcceptedFollow() {
+    void shouldNotifyFolloweeForPendingAndAcceptedFollowAndSkipUnfollowOrRejected() {
         notificationConsumerService = newConsumer();
         when(notificationRepository.save(org.mockito.ArgumentMatchers.any(Notification.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
@@ -244,12 +244,20 @@ class NotificationConsumerServiceTest {
                 .followerId(followerId.toString()).followingId(followingId.toString()).status("PENDING").build());
         notificationConsumerService.handleFollowEvent(FollowEvent.builder()
                 .followerId(followerId.toString()).followingId(followingId.toString()).status("ACCEPTED").build());
+        notificationConsumerService.handleFollowEvent(FollowEvent.builder()
+                .followerId(followerId.toString()).followingId(followingId.toString()).status("UNFOLLOW").build());
+        notificationConsumerService.handleFollowEvent(FollowEvent.builder()
+                .followerId(followerId.toString()).followingId(followingId.toString()).status("REJECTED").build());
 
         ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
-        verify(notificationRepository).save(captor.capture());
-        assertThat(captor.getValue().getUserId()).isEqualTo(followingId);
-        assertThat(captor.getValue().getActorId()).isEqualTo(followerId);
-        assertThat(captor.getValue().getType()).isEqualTo(NotificationType.FOLLOW);
+        verify(notificationRepository, times(2)).save(captor.capture());
+        List<Notification> saved = captor.getAllValues();
+        assertThat(saved.get(0).getUserId()).isEqualTo(followingId);
+        assertThat(saved.get(0).getTargetType()).isEqualTo("FOLLOW_REQUEST");
+        assertThat(saved.get(0).getPayload()).contains("yêu cầu theo dõi");
+        assertThat(saved.get(1).getUserId()).isEqualTo(followingId);
+        assertThat(saved.get(1).getTargetType()).isEqualTo("USER");
+        assertThat(saved.get(1).getPayload()).contains("đã bắt đầu theo dõi bạn");
     }
 
     @Test
@@ -355,7 +363,7 @@ class NotificationConsumerServiceTest {
                 UUID followerId = UUID.randomUUID();
                 UUID followingId = UUID.randomUUID();
                 String payload = """
-                                {"eventId":"%s","schemaVersion":1,"data":{"followerId":"%s","followingId":"%s","status":"PENDING"}}
+                                {"eventId":"%s","schemaVersion":1,"data":{"followerId":"%s","followingId":"%s","status":"UNFOLLOW"}}
                                 """.formatted(eventId, followerId, followingId);
                 doAnswer(invocation -> {
                         ((Runnable) invocation.getArgument(2)).run();

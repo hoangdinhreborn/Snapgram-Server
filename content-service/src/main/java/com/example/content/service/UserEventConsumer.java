@@ -64,6 +64,13 @@ public class UserEventConsumer {
                             });
                     view.setPrivate(isPrivate);
                     userPrivacyViewRepository.save(view);
+                    if (authServiceClient != null) {
+                        authServiceClient.evict(userId);
+                    }
+                    evictPostCache();
+                    if (!isPrivate) {
+                        followService.acceptAllPendingRequests(userId);
+                    }
 
                     log.info("Updated privacy for user {}: isPrivate={}", userId, isPrivate);
                 }

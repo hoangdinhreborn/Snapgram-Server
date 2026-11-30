@@ -1,9 +1,12 @@
 package com.example.content.service;
 
+import com.example.content.dto.follow.FollowCountsResponse;
 import com.example.content.dto.follow.FollowResponse;
+import com.example.content.dto.follow.FollowStatusResponse;
 import com.example.content.entity.Follow;
 import com.example.content.entity.FollowStatus;
 import com.example.content.entity.UserPrivacyView;
+import com.example.content.event.EventIds;
 import com.example.content.event.FollowEvent;
 import com.example.content.exception.AccessDeniedException;
 import com.example.content.exception.ContentNotFoundException;
@@ -19,7 +22,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @Slf4j
@@ -32,11 +42,16 @@ public class FollowService {
     private final UserPrivacyViewRepository userPrivacyViewRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final com.example.content.client.AuthServiceClient authServiceClient;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public FollowResponse follow(UUID followerId, UUID followingId) {
         if (followerId.equals(followingId)) {
             throw new IllegalArgumentException("You cannot follow yourself");
+        }
+
+        if (authServiceClient.isMutuallyBlocked(followerId, followingId)) {
+            throw new ContentNotFoundException("User not found");
         }
 
         if (followRepository.findByFollowerIdAndFollowingId(followerId, followingId).isPresent()) {
@@ -48,7 +63,14 @@ public class FollowService {
                 .map(UserPrivacyView::isPrivate)
                 .orElseGet(() -> {
                     com.example.content.client.AuthServiceClient.UserSummary summary = authServiceClient.getUserSummary(followingId);
-                    return summary != null && summary.isPrivateAccount();
+                    boolean priv = summary != null && summary.isPrivateAccount();
+                    if (summary != null) {
+                        UserPrivacyView v = new UserPrivacyView();
+                        v.setUserId(followingId);
+                        v.setPrivate(priv);
+                        userPrivacyViewRepository.save(v);
+                    }
+                    return priv;
                 });
 
         FollowStatus status = isPrivate ? FollowStatus.PENDING : FollowStatus.ACCEPTED;
@@ -60,7 +82,16 @@ public class FollowService {
         Follow saved = followRepository.save(follow);
 
         if (status == FollowStatus.ACCEPTED) {
-            publishFollowEvent(saved);
+            publishFollowStatusEvent(
+                    saved.getId() != null ? saved.getId().toString() : UUID.randomUUID().toString(),
+                    saved.getFollowerId(),
+                    saved.getFollowingId(),
+                    FollowStatus.ACCEPTED.name());
+        } else {
+            String pendingEventId = saved.getId() != null
+                    ? EventIds.stableFor(TOPIC_FOLLOW, saved.getId().toString(), FollowStatus.PENDING.name())
+                    : UUID.randomUUID().toString();
+            publishFollowStatusEvent(pendingEventId, saved.getFollowerId(), saved.getFollowingId(), FollowStatus.PENDING.name());
         }
 
         return toResponse(saved);
@@ -71,7 +102,9 @@ public class FollowService {
         Follow follow = followRepository.findByFollowerIdAndFollowingId(followerId, followingId)
                 .orElseThrow(() -> new ContentNotFoundException("Follow relationship not found"));
         followRepository.delete(follow);
-        publishFollowStatusEvent(follow.getId(), followerId, followingId, "UNFOLLOW");
+        publishFollowStatusEvent(
+                follow.getId() != null ? follow.getId().toString() : UUID.randomUUID().toString(),
+                followerId, followingId, "UNFOLLOW");
     }
 
     @Transactional
@@ -84,7 +117,9 @@ public class FollowService {
         followRepository.findByFollowerIdAndFollowingId(followerId, followingId)
                 .ifPresent(follow -> {
                     followRepository.delete(follow);
-                    publishFollowStatusEvent(follow.getId(), followerId, followingId, "UNFOLLOW");
+                    publishFollowStatusEvent(
+                            follow.getId() != null ? follow.getId().toString() : UUID.randomUUID().toString(),
+                            followerId, followingId, "UNFOLLOW");
                     log.info("Removed follow relation: {} -> {} due to block", followerId, followingId);
                 });
     }
@@ -100,11 +135,43 @@ public class FollowService {
         if (follow.getStatus() != FollowStatus.PENDING) {
             throw new IllegalArgumentException("Request is not pending");
         }
+        if (authServiceClient.isMutuallyBlocked(follow.getFollowerId(), followingId)) {
+            followRepository.delete(follow);
+            throw new ContentNotFoundException("User not found");
+        }
 
         follow.setStatus(FollowStatus.ACCEPTED);
         Follow saved = followRepository.save(follow);
-        publishFollowEvent(saved);
+        String acceptedEventId = saved.getId() != null
+                ? EventIds.stableFor(TOPIC_FOLLOW, saved.getId().toString(), FollowStatus.ACCEPTED.name())
+                : UUID.randomUUID().toString();
+        publishFollowStatusEvent(acceptedEventId, saved.getFollowerId(), saved.getFollowingId(), FollowStatus.ACCEPTED.name());
         return toResponse(saved);
+    }
+
+    /** Auto-accept all pending follow requests when an account switches from Private to Public. */
+    @Transactional
+    public int acceptAllPendingRequests(UUID followingId) {
+        List<Follow> pending = followRepository.findByFollowingIdAndStatus(followingId, FollowStatus.PENDING);
+        if (pending.isEmpty()) {
+            return 0;
+        }
+        int accepted = 0;
+        for (Follow follow : pending) {
+            if (authServiceClient.isMutuallyBlocked(follow.getFollowerId(), followingId)) {
+                followRepository.delete(follow);
+                continue;
+            }
+            follow.setStatus(FollowStatus.ACCEPTED);
+            Follow saved = followRepository.save(follow);
+            String acceptedEventId = saved.getId() != null
+                    ? EventIds.stableFor(TOPIC_FOLLOW, saved.getId().toString(), FollowStatus.ACCEPTED.name())
+                    : UUID.randomUUID().toString();
+            publishFollowStatusEvent(acceptedEventId, saved.getFollowerId(), saved.getFollowingId(), FollowStatus.ACCEPTED.name());
+            accepted++;
+        }
+        log.info("Auto-accepted {} pending follow request(s) for user {} switching to public", accepted, followingId);
+        return accepted;
     }
 
     @Transactional
@@ -116,19 +183,34 @@ public class FollowService {
             throw new AccessDeniedException("This is not your follow request");
         }
         followRepository.delete(follow);
-        publishFollowStatusEvent(follow.getId(), follow.getFollowerId(), followingId, "REJECTED");
+        publishFollowStatusEvent(
+                follow.getId() != null ? follow.getId().toString() : UUID.randomUUID().toString(),
+                follow.getFollowerId(), followingId, "REJECTED");
     }
 
     @Transactional(readOnly = true)
-    public Page<FollowResponse> getFollowers(UUID userId, Pageable pageable) {
-        return followRepository.findByFollowingIdAndStatus(userId, FollowStatus.ACCEPTED, pageable)
+    public Page<FollowResponse> getFollowers(UUID targetUserId, UUID viewerId, Pageable pageable) {
+        privacyAccessService.assertCanViewUserContent(targetUserId, viewerId);
+        return followRepository.findByFollowingIdAndStatus(targetUserId, FollowStatus.ACCEPTED, pageable)
                 .map(this::toResponse);
     }
 
     @Transactional(readOnly = true)
-    public Page<FollowResponse> getFollowing(UUID userId, Pageable pageable) {
-        return followRepository.findByFollowerIdAndStatus(userId, FollowStatus.ACCEPTED, pageable)
+    public Page<FollowResponse> getFollowing(UUID targetUserId, UUID viewerId, Pageable pageable) {
+        privacyAccessService.assertCanViewUserContent(targetUserId, viewerId);
+        return followRepository.findByFollowerIdAndStatus(targetUserId, FollowStatus.ACCEPTED, pageable)
                 .map(this::toResponse);
+    }
+
+    @Transactional(readOnly = true)
+    public FollowCountsResponse getFollowCounts(UUID targetUserId, UUID viewerId) {
+        if (viewerId != null && !targetUserId.equals(viewerId)
+                && authServiceClient.isMutuallyBlocked(viewerId, targetUserId)) {
+            return new FollowCountsResponse(0, 0);
+        }
+        long followers = followRepository.countByFollowingIdAndStatus(targetUserId, FollowStatus.ACCEPTED);
+        long following = followRepository.countByFollowerIdAndStatus(targetUserId, FollowStatus.ACCEPTED);
+        return new FollowCountsResponse(followers, following);
     }
 
     @Transactional(readOnly = true)
@@ -137,25 +219,49 @@ public class FollowService {
                 .map(this::toResponse);
     }
 
-    /** Trạng thái follow của followerId với followingId — dùng cho nút Theo dõi ở Reels. */
+    /** Trạng thái follow của followerId với followingId: following=true chỉ khi ACCEPTED. */
     @Transactional(readOnly = true)
-    public com.example.content.dto.follow.FollowStatusResponse getFollowStatus(UUID followerId, UUID followingId) {
+    public FollowStatusResponse getFollowStatus(UUID followerId, UUID followingId) {
         if (followerId.equals(followingId)) {
-            return new com.example.content.dto.follow.FollowStatusResponse(false, "SELF");
+            return new FollowStatusResponse(false, "SELF");
         }
         return followRepository.findByFollowerIdAndFollowingId(followerId, followingId)
-                .map(f -> new com.example.content.dto.follow.FollowStatusResponse(true, f.getStatus().name()))
-                .orElseGet(() -> new com.example.content.dto.follow.FollowStatusResponse(false, null));
+                .map(f -> new FollowStatusResponse(f.getStatus() == FollowStatus.ACCEPTED, f.getStatus().name()))
+                .orElseGet(() -> new FollowStatusResponse(false, null));
     }
 
-    private void publishFollowEvent(Follow follow) {
-        publishFollowStatusEvent(follow.getId(), follow.getFollowerId(), follow.getFollowingId(), follow.getStatus().name());
+    /** Tra cứu batch trạng thái follow (ACCEPTED / PENDING / SELF / null) cho danh sách targetUserIds. */
+    @Transactional(readOnly = true)
+    public Map<String, FollowStatusResponse> getFollowStatuses(UUID followerId, Collection<UUID> targetUserIds) {
+        if (targetUserIds == null || targetUserIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<UUID> distinct = targetUserIds.stream().distinct().limit(50).toList();
+        Map<UUID, Follow> existingByTarget = followRepository.findByFollowerIdAndFollowingIdIn(followerId, distinct)
+                .stream()
+                .collect(Collectors.toMap(Follow::getFollowingId, Function.identity(), (a, b) -> a));
+
+        Map<String, FollowStatusResponse> result = new HashMap<>(distinct.size());
+        for (UUID targetId : distinct) {
+            if (followerId.equals(targetId)) {
+                result.put(targetId.toString(), new FollowStatusResponse(false, "SELF"));
+            } else {
+                Follow f = existingByTarget.get(targetId);
+                if (f != null) {
+                    result.put(targetId.toString(),
+                            new FollowStatusResponse(f.getStatus() == FollowStatus.ACCEPTED, f.getStatus().name()));
+                } else {
+                    result.put(targetId.toString(), new FollowStatusResponse(false, null));
+                }
+            }
+        }
+        return result;
     }
 
-    private void publishFollowStatusEvent(UUID followId, UUID followerId, UUID followingId, String status) {
+    private void publishFollowStatusEvent(String eventId, UUID followerId, UUID followingId, String status) {
         try {
             kafkaTemplate.send(TOPIC_FOLLOW, followerId.toString(), FollowEvent.builder()
-                    .eventId(followId != null ? followId.toString() : UUID.randomUUID().toString())
+                    .eventId(eventId)
                     .followerId(followerId.toString())
                     .followingId(followingId.toString())
                     .status(status)

@@ -26,6 +26,8 @@ public interface PostRepository extends JpaRepository<Post, UUID> {
 
     Page<Post> findByAuthorIdAndStatusNotOrderByCreatedAtDesc(UUID authorId, PostStatus status, Pageable pageable);
 
+    long countByAuthorIdAndStatusNot(UUID authorId, PostStatus status);
+
     Page<Post> findByStatusAndVisibilityOrderByCreatedAtDesc(PostStatus status, Visibility visibility, Pageable pageable);
 
     /** Danh sách Reels/Video công khai, mới nhất trước — dùng cho tab Reels có phân trang. */

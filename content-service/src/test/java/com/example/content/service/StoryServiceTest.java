@@ -40,11 +40,13 @@ class StoryServiceTest {
     private KafkaTemplate<String, Object> kafkaTemplate;
     @Mock
     private com.example.content.client.AuthServiceClient authServiceClient;
+    @Mock
+    private PrivacyAccessService privacyAccessService;
 
     @Test
     void publicStoryEventContainsAcceptedFollowerIdsAndStableStoryId() {
         StoryService storyService = new StoryService(storyRepository, storyViewRepository, followRepository,
-                closeFriendRepository, kafkaTemplate, authServiceClient);
+                closeFriendRepository, kafkaTemplate, authServiceClient, privacyAccessService);
         ReflectionTestUtils.setField(storyService, "storyTtlHours", 24);
         UUID authorId = UUID.randomUUID();
         UUID storyId = UUID.randomUUID();
@@ -72,7 +74,7 @@ class StoryServiceTest {
     @Test
     void privateStoryDoesNotFanOutToFollowers() {
         StoryService storyService = new StoryService(storyRepository, storyViewRepository, followRepository,
-                closeFriendRepository, kafkaTemplate, authServiceClient);
+                closeFriendRepository, kafkaTemplate, authServiceClient, privacyAccessService);
         ReflectionTestUtils.setField(storyService, "storyTtlHours", 24);
         UUID authorId = UUID.randomUUID();
         UUID storyId = UUID.randomUUID();

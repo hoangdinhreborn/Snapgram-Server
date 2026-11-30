@@ -38,11 +38,13 @@ public class CommentService {
     private final com.example.content.client.AuthServiceClient authServiceClient;
     private final MentionService mentionService;
     private final NotificationEventPublisher notificationEventPublisher;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public CommentResponse createComment(UUID postId, UUID authorId, CreateCommentRequest request) {
         Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
                 .orElseThrow(() -> new ContentNotFoundException("Post not found"));
+        privacyAccessService.assertCanViewPost(post, authorId);
 
         // Validate parent comment belongs to same post and resolve to root parent if replying to a child (Instagram style - max depth 1)
         UUID resolvedParentId = null;
@@ -120,8 +122,9 @@ public class CommentService {
 
     @Transactional(readOnly = true)
     public Page<CommentResponse> getRootComments(UUID postId, UUID requesterId, Pageable pageable) {
-        postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
+        Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
                 .orElseThrow(() -> new ContentNotFoundException("Post not found"));
+        privacyAccessService.assertCanViewPost(post, requesterId);
         Page<Comment> comments = commentRepository.findRootCommentsByPostId(postId, pageable);
         List<UUID> authorIds = comments.getContent().stream().map(Comment::getAuthorId).distinct().toList();
         Map<UUID, com.example.content.client.AuthServiceClient.UserSummary> authorMap =
@@ -146,6 +149,9 @@ public class CommentService {
 
     @Transactional(readOnly = true)
     public Page<CommentResponse> getReplies(UUID postId, UUID parentCommentId, UUID requesterId, Pageable pageable) {
+        Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
+                .orElseThrow(() -> new ContentNotFoundException("Post not found"));
+        privacyAccessService.assertCanViewPost(post, requesterId);
         Page<Comment> comments = commentRepository.findReplies(postId, parentCommentId, pageable);
         List<UUID> authorIds = comments.getContent().stream().map(Comment::getAuthorId).distinct().toList();
         Map<UUID, com.example.content.client.AuthServiceClient.UserSummary> authorMap =

@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,11 +17,19 @@ public interface FollowRepository extends JpaRepository<Follow, UUID> {
 
     Optional<Follow> findByFollowerIdAndFollowingId(UUID followerId, UUID followingId);
 
+    List<Follow> findByFollowerIdAndFollowingIdIn(UUID followerId, Collection<UUID> followingIds);
+
     boolean existsByFollowerIdAndFollowingIdAndStatus(UUID followerId, UUID followingId, FollowStatus status);
 
     Page<Follow> findByFollowingIdAndStatus(UUID followingId, FollowStatus status, Pageable pageable);
 
+    List<Follow> findByFollowingIdAndStatus(UUID followingId, FollowStatus status);
+
     Page<Follow> findByFollowerIdAndStatus(UUID followerId, FollowStatus status, Pageable pageable);
+
+    long countByFollowingIdAndStatus(UUID followingId, FollowStatus status);
+
+    long countByFollowerIdAndStatus(UUID followerId, FollowStatus status);
 
     /** IDs of users that followerId is following with given status */
     @Query("SELECT f.followingId FROM Follow f WHERE f.followerId = :followerId AND f.status = :status")

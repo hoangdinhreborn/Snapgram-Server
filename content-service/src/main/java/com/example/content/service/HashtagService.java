@@ -37,6 +37,7 @@ public class HashtagService {
     private final PostHashtagRepository postHashtagRepository;
     private final PostRepository postRepository;
     private final PostMediaRepository postMediaRepository;
+    private final PrivacyAccessService privacyAccessService;
 
     @Cacheable(value = "hashtag-search", key = "#q")
     @Transactional(readOnly = true)
@@ -51,7 +52,7 @@ public class HashtagService {
     }
 
     @Transactional(readOnly = true)
-    public Page<PostResponse> getPostsByHashtag(String tag, Pageable pageable) {
+    public Page<PostResponse> getPostsByHashtag(String tag, UUID requesterId, Pageable pageable) {
         Hashtag hashtag = hashtagRepository.findByTagIgnoreCase(tag)
                 .orElseThrow(() -> new ContentNotFoundException("Hashtag not found: " + tag));
 
@@ -61,7 +62,7 @@ public class HashtagService {
                 .map(id -> postRepository.findByIdAndStatusNot(id, PostStatus.DELETED))
                 .filter(java.util.Optional::isPresent)
                 .map(java.util.Optional::get)
-                .filter(p -> p.getVisibility() == Visibility.PUBLIC)
+                .filter(p -> p.getVisibility() == Visibility.PUBLIC && privacyAccessService.canViewPost(p, requesterId))
                 .toList();
 
         List<UUID> validPostIds = postEntities.stream().map(Post::getId).toList();

@@ -1,10 +1,14 @@
 package com.example.content.controller;
 
+import com.example.content.dto.follow.BatchFollowStatusRequest;
+import com.example.content.dto.follow.FollowCountsResponse;
 import com.example.content.dto.follow.FollowResponse;
+import com.example.content.dto.follow.FollowStatusResponse;
 import com.example.content.service.FollowService;
 import com.example.content.util.UserContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -12,6 +16,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -54,9 +59,24 @@ public class FollowController {
 
     @Operation(summary = "Trạng thái follow với một user")
     @GetMapping("/status/{targetUserId}")
-    public ResponseEntity<com.example.content.dto.follow.FollowStatusResponse> getFollowStatus(
+    public ResponseEntity<FollowStatusResponse> getFollowStatus(
             @PathVariable UUID targetUserId) {
         return ResponseEntity.ok(followService.getFollowStatus(UserContext.getCurrentUserId(), targetUserId));
+    }
+
+    @Operation(summary = "Tra cứu batch trạng thái follow với nhiều user")
+    @PostMapping("/statuses")
+    public ResponseEntity<Map<String, FollowStatusResponse>> getFollowStatuses(
+            @Valid @RequestBody BatchFollowStatusRequest request) {
+        return ResponseEntity.ok(followService.getFollowStatuses(
+                UserContext.getCurrentUserId(), request.getTargetUserIds()));
+    }
+
+    @Operation(summary = "Số lượng followers và following của một user")
+    @GetMapping("/counts/{userId}")
+    public ResponseEntity<FollowCountsResponse> getFollowCounts(@PathVariable UUID userId) {
+        UUID viewerId = UserContext.getOptionalCurrentUserId();
+        return ResponseEntity.ok(followService.getFollowCounts(userId, viewerId));
     }
 
     @Operation(summary = "Danh sách followers")
@@ -65,9 +85,10 @@ public class FollowController {
             @RequestParam(required = false) UUID userId,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
+        UUID viewerId = UserContext.getOptionalCurrentUserId();
         UUID targetId = (userId != null) ? userId : UserContext.getCurrentUserId();
         size = Math.min(size, 50);
-        return ResponseEntity.ok(followService.getFollowers(targetId, PageRequest.of(page, size)));
+        return ResponseEntity.ok(followService.getFollowers(targetId, viewerId, PageRequest.of(page, size)));
     }
 
     @Operation(summary = "Danh sách following")
@@ -76,9 +97,10 @@ public class FollowController {
             @RequestParam(required = false) UUID userId,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
+        UUID viewerId = UserContext.getOptionalCurrentUserId();
         UUID targetId = (userId != null) ? userId : UserContext.getCurrentUserId();
         size = Math.min(size, 50);
-        return ResponseEntity.ok(followService.getFollowing(targetId, PageRequest.of(page, size)));
+        return ResponseEntity.ok(followService.getFollowing(targetId, viewerId, PageRequest.of(page, size)));
     }
 
     @Operation(summary = "Danh sách follow requests đang chờ")

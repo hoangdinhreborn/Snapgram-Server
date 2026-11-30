@@ -29,10 +29,16 @@ class FollowServiceEventTest {
     @Mock private UserPrivacyViewRepository userPrivacyViewRepository;
     @Mock private KafkaTemplate<String, Object> kafkaTemplate;
     @Mock private com.example.content.client.AuthServiceClient authServiceClient;
+    @Mock private PrivacyAccessService privacyAccessService;
+
+    private FollowService createService() {
+        return new FollowService(followRepository, userPrivacyViewRepository, kafkaTemplate,
+                authServiceClient, privacyAccessService);
+    }
 
     @Test
     void acceptedFollowPublishesStableFollowId() {
-        FollowService followService = new FollowService(followRepository, userPrivacyViewRepository, kafkaTemplate, authServiceClient);
+        FollowService followService = createService();
         UUID followerId = UUID.randomUUID();
         UUID followingId = UUID.randomUUID();
         UUID relationshipId = UUID.randomUUID();
@@ -55,7 +61,7 @@ class FollowServiceEventTest {
 
     @Test
     void unfollowPublishesUnfollowEvent() {
-        FollowService followService = new FollowService(followRepository, userPrivacyViewRepository, kafkaTemplate, authServiceClient);
+        FollowService followService = createService();
         UUID followerId = UUID.randomUUID();
         UUID followingId = UUID.randomUUID();
         UUID relationshipId = UUID.randomUUID();
@@ -81,7 +87,7 @@ class FollowServiceEventTest {
 
     @Test
     void rejectRequestPublishesRejectedEvent() {
-        FollowService followService = new FollowService(followRepository, userPrivacyViewRepository, kafkaTemplate, authServiceClient);
+        FollowService followService = createService();
         UUID followerId = UUID.randomUUID();
         UUID followingId = UUID.randomUUID();
         UUID followId = UUID.randomUUID();
@@ -107,7 +113,7 @@ class FollowServiceEventTest {
 
     @Test
     void removeMutualFollowDeletesBothAndPublishesUnfollowEvents() {
-        FollowService followService = new FollowService(followRepository, userPrivacyViewRepository, kafkaTemplate, authServiceClient);
+        FollowService followService = createService();
         UUID userA = UUID.randomUUID();
         UUID userB = UUID.randomUUID();
 

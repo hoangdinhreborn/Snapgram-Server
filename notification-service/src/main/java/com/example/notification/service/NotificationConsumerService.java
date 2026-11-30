@@ -365,15 +365,26 @@ public class NotificationConsumerService {
         if (event.getFollowerId() == null || event.getFollowingId() == null || event.getStatus() == null) {
             throw new IllegalArgumentException("Follow event is missing required fields");
         }
-        if (!"ACCEPTED".equalsIgnoreCase(event.getStatus())) {
+        String status = event.getStatus();
+        boolean isAccepted = "ACCEPTED".equalsIgnoreCase(status);
+        boolean isPending = "PENDING".equalsIgnoreCase(status);
+        if (!isAccepted && !isPending) {
             return;
         }
 
         UUID followerId = UUID.fromString(event.getFollowerId());
         UUID followingId = UUID.fromString(event.getFollowingId());
-        createAndDeliver(followingId, followerId, NotificationType.FOLLOW, "USER", followerId.toString(), Map.of(
+        if (authServiceClient.isMutuallyBlocked(followerId, followingId)) {
+            log.debug("Skipping follow notification: follower {} and following {} are mutually blocked", followerId, followingId);
+            return;
+        }
+
+        String targetType = isPending ? "FOLLOW_REQUEST" : "USER";
+        String message = isPending ? "đã gửi yêu cầu theo dõi bạn" : "đã bắt đầu theo dõi bạn";
+        createAndDeliver(followingId, followerId, NotificationType.FOLLOW, targetType, followerId.toString(), Map.of(
                 "followerId", followerId.toString(),
-                "message", "đã bắt đầu theo dõi bạn",
+                "status", status.toUpperCase(),
+                "message", message,
                 "createdAt", event.getCreatedAt() == null ? Instant.now().toString() : event.getCreatedAt().toString()
         ));
     }

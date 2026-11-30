@@ -67,8 +67,9 @@ class CommentServiceMentionTest {
 
     @BeforeEach
     void setUp() {
+        PrivacyAccessService privacyAccess = new PrivacyAccessService(privacy, follows, friends, auth);
         service = new CommentService(comments, likes, posts, auth, new MentionService(auth, privacy, follows, friends),
-                new NotificationEventPublisher(kafka));
+                new NotificationEventPublisher(kafka), privacyAccess);
         Post post = new Post();
         post.setId(postId);
         post.setAuthorId(owner);

@@ -40,6 +40,7 @@ public class StoryService {
     private final CloseFriendRepository closeFriendRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final com.example.content.client.AuthServiceClient authServiceClient;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public StoryResponse createStory(UUID authorId, CreateStoryRequest request) {
@@ -163,9 +164,7 @@ public class StoryService {
         Story story = storyRepository.findById(storyId)
                 .orElseThrow(() -> new ContentNotFoundException("Story not found"));
 
-        if (viewerId != null && authServiceClient.isMutuallyBlocked(viewerId, story.getAuthorId())) {
-            throw new ContentNotFoundException("Story not found");
-        }
+        checkStoryVisibility(story, viewerId);
 
         if (story.getExpiresAt().isBefore(Instant.now())) return;
         if (story.getAuthorId().equals(viewerId)) return; // Don't record author's own view
@@ -197,20 +196,7 @@ public class StoryService {
     }
 
     private void checkStoryVisibility(Story story, UUID requesterId) {
-        if (story.getAuthorId().equals(requesterId)) return;
-        if (story.getVisibility() == Visibility.PRIVATE) {
-            throw new AccessDeniedException("This story is private");
-        }
-        if (story.getVisibility() == Visibility.FOLLOWERS) {
-            boolean isFollowing = followRepository.existsByFollowerIdAndFollowingIdAndStatus(
-                    requesterId, story.getAuthorId(), FollowStatus.ACCEPTED);
-            if (!isFollowing) throw new AccessDeniedException("This story is for followers only");
-        }
-        if (story.getVisibility() == Visibility.CLOSE_FRIENDS) {
-            boolean isCloseFriend = closeFriendRepository.existsByIdOwnerIdAndIdFriendId(
-                    story.getAuthorId(), requesterId);
-            if (!isCloseFriend) throw new AccessDeniedException("This story is for close friends only");
-        }
+        privacyAccessService.assertCanViewStory(story, requesterId);
     }
 
     private StoryResponse toResponse(Story s, boolean viewedByMe,

@@ -233,6 +233,7 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
                 (path.startsWith("/api/posts/") && !path.equals("/api/posts/me") && !path.equals("/api/posts/feed")) ||
                 path.startsWith("/api/users/search") ||
                 path.startsWith("/api/hashtags") ||
+                path.startsWith("/api/follows/counts/") ||
                 (path.startsWith("/api/users/") && !path.startsWith("/api/users/me"))) {
                 return true;
             }

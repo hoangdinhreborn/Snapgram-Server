@@ -29,6 +29,7 @@ public class HighlightService {
     private final HighlightItemRepository highlightItemRepository;
     private final StoryRepository storyRepository;
     private final com.example.content.client.AuthServiceClient authServiceClient;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public HighlightResponse createHighlight(UUID userId, CreateHighlightRequest request) {
@@ -71,7 +72,7 @@ public class HighlightService {
 
     @Transactional(readOnly = true)
     public List<HighlightResponse> getUserHighlights(UUID userId, UUID viewerId) {
-        if (viewerId != null && authServiceClient.isMutuallyBlocked(viewerId, userId)) {
+        if (!privacyAccessService.canViewUserContent(userId, viewerId)) {
             return Collections.emptyList();
         }
         List<Highlight> highlights = highlightRepository.findByUserIdOrderByCreatedAtDesc(userId);
@@ -102,6 +103,7 @@ public class HighlightService {
         if (viewerId != null && authServiceClient.isMutuallyBlocked(viewerId, highlight.getUserId())) {
             throw new ContentNotFoundException("Highlight not found");
         }
+        privacyAccessService.assertCanViewUserContent(highlight.getUserId(), viewerId);
 
         List<HighlightItem> items = highlightItemRepository.findByIdHighlightIdOrderByCreatedAtDesc(highlightId);
 

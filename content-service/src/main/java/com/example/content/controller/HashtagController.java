@@ -3,6 +3,7 @@ package com.example.content.controller;
 import com.example.content.dto.hashtag.HashtagResponse;
 import com.example.content.dto.post.PostResponse;
 import com.example.content.service.HashtagService;
+import com.example.content.util.UserContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
@@ -12,6 +13,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/hashtags")
@@ -33,7 +35,8 @@ public class HashtagController {
             @PathVariable String tag,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
+        UUID requesterId = UserContext.getOptionalCurrentUserId();
         size = Math.min(size, 50);
-        return ResponseEntity.ok(hashtagService.getPostsByHashtag(tag, PageRequest.of(page, size)));
+        return ResponseEntity.ok(hashtagService.getPostsByHashtag(tag, requesterId, PageRequest.of(page, size)));
     }
 }
