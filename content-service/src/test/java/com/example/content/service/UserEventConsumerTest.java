@@ -26,6 +26,12 @@ class UserEventConsumerTest {
     @Mock
     private FollowService followService;
 
+    @Mock
+    private com.example.content.client.AuthServiceClient authServiceClient;
+
+    @Mock
+    private org.springframework.beans.factory.ObjectProvider<org.springframework.cache.CacheManager> cacheManagerProvider;
+
     @InjectMocks
     private UserEventConsumer userEventConsumer;
 
@@ -64,6 +70,25 @@ class UserEventConsumerTest {
         verify(userPrivacyViewRepository).save(captor.capture());
         assertThat(captor.getValue().getUserId()).isEqualTo(userId);
         assertThat(captor.getValue().isPrivate()).isTrue();
+        verify(authServiceClient).evict(userId);
         verifyNoInteractions(followService);
+    }
+
+    @Test
+    void handleUserEvent_PrivacyChangedToPublic_AutoAcceptsPendingRequests() {
+        UUID userId = UUID.randomUUID();
+
+        Map<String, Object> payload = Map.of(
+                "eventType", "PRIVACY_CHANGED",
+                "userId", userId.toString(),
+                "isPrivate", false
+        );
+
+        when(userPrivacyViewRepository.findById(userId)).thenReturn(Optional.empty());
+
+        userEventConsumer.handleUserEvent(payload);
+
+        verify(authServiceClient).evict(userId);
+        verify(followService).acceptAllPendingRequests(userId);
     }
 }

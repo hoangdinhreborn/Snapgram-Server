@@ -9,8 +9,8 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @AllArgsConstructor
 public class FollowStatusResponse {
-    /** Đã có quan hệ follow (kể cả đang PENDING) hay chưa. */
+    /** True chỉ khi đã được chấp nhận follow (ACCEPTED); false khi PENDING hoặc chưa follow. */
     private boolean following;
-    /** ACCEPTED | PENDING | null khi chưa follow. */
+    /** ACCEPTED | PENDING | SELF | null khi chưa follow. */
     private String status;
 }

@@ -72,10 +72,12 @@ class PostServiceEventTest {
     void setUp() {
         MentionService mentionService = new MentionService(authServiceClient, userPrivacyViewRepository, followRepository,
                 closeFriendRepository);
+        PrivacyAccessService privacyAccess = new PrivacyAccessService(userPrivacyViewRepository, followRepository,
+                closeFriendRepository, authServiceClient);
         postService = new PostService(postRepository, postMediaRepository, followRepository,
                 muteRepository, closeFriendRepository, hashtagRepository, postHashtagRepository, postMentionRepository,
                 interactionRepository, savedPostRepository, kafkaTemplate, recommenderClient, authServiceClient,
-                mentionService, new NotificationEventPublisher(kafkaTemplate));
+                mentionService, new NotificationEventPublisher(kafkaTemplate), privacyAccess);
     }
 
     @Test

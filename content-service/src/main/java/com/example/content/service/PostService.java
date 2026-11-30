@@ -55,6 +55,7 @@ public class PostService {
     private final com.example.content.client.AuthServiceClient authServiceClient;
     private final MentionService mentionService;
     private final NotificationEventPublisher notificationEventPublisher;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public PostResponse createPost(UUID authorId, CreatePostRequest request) {
@@ -292,6 +293,10 @@ public class PostService {
         if (requesterId != null && authServiceClient.isMutuallyBlocked(requesterId, targetUserId)) {
             return new org.springframework.data.domain.PageImpl<>(Collections.emptyList(), pageable, 0);
         }
+        if (!privacyAccessService.canViewUserContent(targetUserId, requesterId)) {
+            long total = postRepository.countByAuthorIdAndStatusNot(targetUserId, PostStatus.DELETED);
+            return new org.springframework.data.domain.PageImpl<>(Collections.emptyList(), pageable, total);
+        }
         List<Visibility> visibilities = resolveVisibilities(targetUserId, requesterId);
         Page<Post> postsPage = postRepository.findPublicPostsByAuthor(targetUserId, PostStatus.DELETED, visibilities, pageable);
         return enrichPageWithMedia(postsPage, requesterId);
@@ -321,7 +326,9 @@ public class PostService {
             List<Post> orderedPosts = new ArrayList<>();
             for (UUID id : postIds) {
                 Post p = postMap.get(id);
-                if (p != null && p.getStatus() != PostStatus.DELETED && !blockedIds.contains(p.getAuthorId())) {
+                if (p != null && p.getStatus() != PostStatus.DELETED
+                        && !blockedIds.contains(p.getAuthorId())
+                        && privacyAccessService.canViewPost(p, userId)) {
                     orderedPosts.add(p);
                 }
             }
@@ -352,11 +359,12 @@ public class PostService {
         }
 
         // If following + own posts are empty (e.g. newly registered user who hasn't posted or following accounts haven't posted),
-        // fallback to public posts so that the feed is never blank
+        // fallback to public posts from public accounts so that the feed is never blank
         if (postsPage.isEmpty()) {
-            postsPage = blockedIds.isEmpty()
+            List<UUID> excludedForPublic = computeExcludedAuthorsForDiscovery(userId, blockedIds);
+            postsPage = excludedForPublic.isEmpty()
                     ? postRepository.findByStatusAndVisibilityOrderByCreatedAtDesc(PostStatus.PUBLISHED, Visibility.PUBLIC, pageable)
-                    : postRepository.findPublicPostsExcludingAuthors(PostStatus.PUBLISHED, Visibility.PUBLIC, blockedIds, pageable);
+                    : postRepository.findPublicPostsExcludingAuthors(PostStatus.PUBLISHED, Visibility.PUBLIC, excludedForPublic, pageable);
         }
 
         return enrichPageWithMedia(postsPage, userId);
@@ -364,12 +372,13 @@ public class PostService {
 
     /**
      * Danh sách Reels công khai có phân trang — cho tab Reels lazy-load.
-     * Gồm cả REEL và VIDEO để không bỏ sót clip dọc/ngang.
+     * Gồm cả REEL và VIDEO để không bỏ sót clip dọc/ngang; loại bỏ tài khoản bị chặn & tài khoản riêng tư chưa follow.
      */
     @Transactional(readOnly = true)
     public Page<PostResponse> getReels(UUID requesterId, Pageable pageable) {
         List<UUID> blockedIds = requesterId != null ? authServiceClient.getMutualBlockedUserIds(requesterId) : Collections.emptyList();
-        Page<Post> reels = blockedIds.isEmpty()
+        List<UUID> excludedIds = computeExcludedAuthorsForDiscovery(requesterId, blockedIds);
+        Page<Post> reels = excludedIds.isEmpty()
                 ? postRepository.findReels(
                         List.of(PostType.REEL, PostType.VIDEO),
                         PostStatus.PUBLISHED,
@@ -379,13 +388,14 @@ public class PostService {
                         List.of(PostType.REEL, PostType.VIDEO),
                         PostStatus.PUBLISHED,
                         Visibility.PUBLIC,
-                        blockedIds,
+                        excludedIds,
                         pageable);
         return enrichPageWithMedia(reels, requesterId);
     }
 
     public Page<PostResponse> getExplorePosts(UUID requesterId, Pageable pageable) {
         List<UUID> blockedIds = requesterId != null ? authServiceClient.getMutualBlockedUserIds(requesterId) : Collections.emptyList();
+        List<UUID> excludedIds = computeExcludedAuthorsForDiscovery(requesterId, blockedIds);
 
         // Try getting recommended order from recommender-service
         List<com.example.content.client.RecommenderClient.RecommendedItem> recs =
@@ -407,7 +417,10 @@ public class PostService {
             List<Post> orderedPosts = new ArrayList<>();
             for (UUID id : postIds) {
                 Post p = postMap.get(id);
-                if (p != null && p.getStatus() == PostStatus.PUBLISHED && p.getVisibility() == Visibility.PUBLIC && !blockedIds.contains(p.getAuthorId())) {
+                if (p != null && p.getStatus() == PostStatus.PUBLISHED
+                        && p.getVisibility() == Visibility.PUBLIC
+                        && !excludedIds.contains(p.getAuthorId())
+                        && privacyAccessService.canViewPost(p, requesterId)) {
                     orderedPosts.add(p);
                 }
             }
@@ -419,12 +432,34 @@ public class PostService {
             }
         }
 
-        Page<Post> postsPage = blockedIds.isEmpty()
+        Page<Post> postsPage = excludedIds.isEmpty()
                 ? postRepository.findByStatusAndVisibilityOrderByCreatedAtDesc(
                         PostStatus.PUBLISHED, Visibility.PUBLIC, pageable)
                 : postRepository.findPublicPostsExcludingAuthors(
-                        PostStatus.PUBLISHED, Visibility.PUBLIC, blockedIds, pageable);
+                        PostStatus.PUBLISHED, Visibility.PUBLIC, excludedIds, pageable);
         return enrichPageWithMedia(postsPage, requesterId);
+    }
+
+    /**
+     * Build excluded author IDs for public discovery surfaces (Explore, Reels, public fallback feed):
+     * mutual blocks union private accounts that requesterId is NOT allowed to view.
+     */
+    private List<UUID> computeExcludedAuthorsForDiscovery(UUID requesterId, List<UUID> blockedIds) {
+        Set<UUID> excluded = new HashSet<>(blockedIds != null ? blockedIds : Collections.emptyList());
+        Set<UUID> privateAuthors = privacyAccessService.getPrivateAuthorIds();
+        if (!privateAuthors.isEmpty()) {
+            Set<UUID> allowed = new HashSet<>();
+            if (requesterId != null) {
+                allowed.add(requesterId);
+                allowed.addAll(followRepository.findAcceptedFollowingIds(requesterId));
+            }
+            for (UUID privAuthor : privateAuthors) {
+                if (!allowed.contains(privAuthor)) {
+                    excluded.add(privAuthor);
+                }
+            }
+        }
+        return new ArrayList<>(excluded);
     }
 
     private Page<PostResponse> enrichPageWithMediaAndReason(Page<Post> page, UUID requesterId, Map<UUID, String> reasonMap) {
@@ -515,23 +550,7 @@ public class PostService {
     }
 
     private void checkVisibility(Post post, UUID requesterId) {
-        if (post.getAuthorId().equals(requesterId)) return;
-        if (requesterId != null && authServiceClient.isMutuallyBlocked(requesterId, post.getAuthorId())) {
-            throw new ContentNotFoundException("Post not found");
-        }
-        if (post.getVisibility() == Visibility.PRIVATE) {
-            throw new AccessDeniedException("This post is private");
-        }
-        if (post.getVisibility() == Visibility.FOLLOWERS) {
-            boolean isFollowing = followRepository.existsByFollowerIdAndFollowingIdAndStatus(
-                    requesterId, post.getAuthorId(), FollowStatus.ACCEPTED);
-            if (!isFollowing) throw new AccessDeniedException("This post is for followers only");
-        }
-        if (post.getVisibility() == Visibility.CLOSE_FRIENDS) {
-            boolean isCloseFriend = closeFriendRepository.existsByIdOwnerIdAndIdFriendId(
-                    post.getAuthorId(), requesterId);
-            if (!isCloseFriend) throw new AccessDeniedException("This post is for close friends only");
-        }
+        privacyAccessService.assertCanViewPost(post, requesterId);
     }
 
     private List<Visibility> resolveVisibilities(UUID targetUserId, UUID requesterId) {

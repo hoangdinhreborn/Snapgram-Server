@@ -25,11 +25,13 @@ public class InteractionService {
     private final InteractionRepository interactionRepository;
     private final PostRepository postRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final PrivacyAccessService privacyAccessService;
 
     @Transactional
     public void interact(UUID postId, UUID userId, InteractionRequest request) {
         Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
                 .orElseThrow(() -> new ContentNotFoundException("Post not found"));
+        privacyAccessService.assertCanViewPost(post, userId);
 
         InteractionType type;
         try {

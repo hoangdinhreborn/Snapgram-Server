@@ -36,6 +36,9 @@ class InteractionServiceTest {
     @Mock
     private KafkaTemplate<String, Object> kafkaTemplate;
 
+    @Mock
+    private PrivacyAccessService privacyAccessService;
+
     @InjectMocks
     private InteractionService interactionService;
 
