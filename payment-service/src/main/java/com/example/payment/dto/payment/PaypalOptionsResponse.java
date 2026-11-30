@@ -1,5 +1,5 @@
 package com.example.payment.dto.payment;
 
-/** The Sandbox amount is expressed in US cents. */
-public record PaypalOptionsResponse(boolean enabled, long amount, String currency) {
+/** PayPal checkout availability and server-owned price in US cents. */
+public record PaypalOptionsResponse(boolean enabled, long amount, String currency, boolean testMode) {
 }

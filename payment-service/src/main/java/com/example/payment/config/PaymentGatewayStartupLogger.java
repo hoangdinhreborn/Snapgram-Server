@@ -1,6 +1,8 @@
 package com.example.payment.config;
 
 import com.example.payment.adapter.momo.MomoProperties;
+import com.example.payment.adapter.paypal.PaypalLiveProperties;
+import com.example.payment.adapter.paypal.PaypalSandboxProperties;
 import com.example.payment.adapter.vnpay.VnpayProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -21,6 +23,8 @@ public class PaymentGatewayStartupLogger implements ApplicationRunner {
 
     private final VnpayProperties vnpay;
     private final MomoProperties momo;
+    private final PaypalLiveProperties paypalLive;
+    private final PaypalSandboxProperties paypalSandbox;
 
     @Override
     public void run(ApplicationArguments args) {
@@ -40,6 +44,15 @@ public class PaymentGatewayStartupLogger implements ApplicationRunner {
         } else {
             log.warn("MoMo CHUA cau hinh (thieu MOMO_PARTNER_CODE/MOMO_ACCESS_KEY/MOMO_SECRET_KEY)"
                     + " — POST /api/payments/momo/create se tra 400");
+        }
+
+        if (paypalLive.isAvailable()) {
+            log.info("PayPal LIVE da bat: amountCents={} USD (webhook configured)", paypalLive.getAmountCents());
+        } else if (paypalLive.isEnabled()) {
+            log.warn("PAYPAL_LIVE_ENABLED=true nhung thieu cau hinh (clientId/clientSecret/webhookId/amountCents>0/HTTPS FRONTEND_URL)");
+        } else if (paypalSandbox.isAvailable()) {
+            log.info("PayPal SANDBOX da bat: amountCents={} USD (webhookConfigured={})",
+                    paypalSandbox.getAmountCents(), paypalSandbox.isWebhookReady());
         }
     }
 

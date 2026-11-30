@@ -1,6 +1,7 @@
 package com.example.payment;
 
-import com.example.payment.adapter.paypal.PaypalSandboxGateway;
+import com.example.payment.adapter.paypal.PaypalGateway;
+import com.example.payment.adapter.paypal.PaypalLiveProperties;
 import com.example.payment.adapter.paypal.PaypalSandboxProperties;
 import com.example.payment.controller.AdminPaymentController;
 import com.example.payment.controller.PaypalPaymentController;
@@ -60,12 +61,13 @@ class PaypalSandboxPaymentTest {
     private static final String APPROVAL = "https://www.sandbox.paypal.com/checkoutnow?token=" + PAYPAL_ID;
     private static final UUID OWNER = UUID.randomUUID();
 
+    private final PaypalLiveProperties liveConfig = new PaypalLiveProperties();
     private final PaypalSandboxProperties config = new PaypalSandboxProperties();
     private final PaymentOrderRepository orders = mock(PaymentOrderRepository.class);
     private final PaymentEventLogRepository events = mock(PaymentEventLogRepository.class);
     private final PaymentOutboxRepository outbox = mock(PaymentOutboxRepository.class);
     private MockRestServiceServer server;
-    private PaypalSandboxGateway gateway;
+    private PaypalGateway gateway;
     private PaymentService service;
     private MockMvc mvc;
 
@@ -73,11 +75,12 @@ class PaypalSandboxPaymentTest {
     void setUp() {
         var client = RestClient.builder();
         server = MockRestServiceServer.bindTo(client).build();
+        liveConfig.setEnabled(false);
         config.setEnabled(true);
         config.setClientId("sandbox-client");
         config.setClientSecret("sandbox-secret");
         config.setFrontendUrl("https://app.example.test:8443/");
-        gateway = new PaypalSandboxGateway(config, new ObjectMapper(), client.build());
+        gateway = new PaypalGateway(liveConfig, config, new ObjectMapper(), client.build());
         service = new PaymentService(orders, events, outbox, new ConfigPaymentCatalog(), null,
                 new PaymentStateMachine(), gateway);
         ReflectionTestUtils.setField(service, "pendingTimeoutMinutes", 15L);
@@ -86,9 +89,8 @@ class PaypalSandboxPaymentTest {
     }
 
     @AfterEach
-    void verifyTransportAndOutbox() {
+    void verifyTransport() {
         server.verify();
-        verifyNoInteractions(outbox);
     }
 
     @Test
@@ -189,9 +191,9 @@ class PaypalSandboxPaymentTest {
         assertEquals("SUCCESS", service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID).status());
         assertEquals(CAPTURE_ID, order.getProviderTransactionNo());
         assertEquals(Instant.parse("2026-01-01T10:11:12Z"), order.getProviderPayDate());
-        assertNull(order.getCompletedEventId());
+        assertNotNull(order.getCompletedEventId());
         verify(orders).save(order);
-        assertLoggedOnce();
+        assertLoggedAndEnqueuedOnce();
     }
 
     @ParameterizedTest
@@ -203,7 +205,7 @@ class PaypalSandboxPaymentTest {
                 MediaType.APPLICATION_JSON));
         assertThrows(PaypalUpstreamException.class, () -> service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID));
         assertEquals(PaymentStatus.PENDING, order.getStatus());
-        verifyNoInteractions(events);
+        verifyNoInteractions(events, outbox);
     }
 
     @ParameterizedTest
@@ -215,7 +217,7 @@ class PaypalSandboxPaymentTest {
                 MediaType.APPLICATION_JSON));
         assertThrows(PaypalUpstreamException.class, () -> service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID));
         assertEquals(PaymentStatus.PENDING, order.getStatus());
-        verifyNoInteractions(events);
+        verifyNoInteractions(events, outbox);
     }
 
     @ParameterizedTest
@@ -233,7 +235,7 @@ class PaypalSandboxPaymentTest {
         }
         expectRead(completed(PAYPAL_ID, LOCAL_ID, "USD", "1.00", "COMPLETED"));
         assertEquals("SUCCESS", service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID).status());
-        assertLoggedOnce();
+        assertLoggedAndEnqueuedOnce();
     }
 
     @Test
@@ -246,9 +248,9 @@ class PaypalSandboxPaymentTest {
         expectCapture().andRespond(withSuccess(completed(PAYPAL_ID, LOCAL_ID, "USD", "1.00", "COMPLETED"),
                 MediaType.APPLICATION_JSON));
         assertEquals("PENDING", service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID).status());
-        verifyNoInteractions(events);
+        verifyNoInteractions(events, outbox);
         assertEquals("SUCCESS", service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID).status());
-        assertLoggedOnce();
+        assertLoggedAndEnqueuedOnce();
     }
 
     @Test
@@ -263,10 +265,10 @@ class PaypalSandboxPaymentTest {
         expectRead(completed(PAYPAL_ID, LOCAL_ID, "USD", "1.00", "COMPLETED"));
         assertThrows(IllegalStateException.class, () -> service.reconcile(LOCAL_ID));
         assertEquals(PaymentStatus.EXPIRED, order.getStatus());
-        verifyNoInteractions(events);
+        verifyNoInteractions(events, outbox);
         assertEquals("SUCCESS", service.reconcile(LOCAL_ID).status());
-        assertNull(order.getCompletedEventId());
-        assertLoggedOnce();
+        assertNotNull(order.getCompletedEventId());
+        assertLoggedAndEnqueuedOnce();
     }
 
     @Test
@@ -276,7 +278,7 @@ class PaypalSandboxPaymentTest {
         expectOauth();
         expectRead("{\"id\":\"" + PAYPAL_ID + "\",\"status\":\"APPROVED\"}");
         assertEquals("EXPIRED", service.capturePaypal(OWNER, LOCAL_ID, PAYPAL_ID).status());
-        verifyNoInteractions(events);
+        verifyNoInteractions(events, outbox);
     }
 
     private void expectOauth() {
@@ -316,9 +318,11 @@ class PaypalSandboxPaymentTest {
         return order;
     }
 
-    private void assertLoggedOnce() {
-        verify(events).insertIfAbsent(any(), eq("paypal:" + LOCAL_ID + ":" + CAPTURE_ID), eq(LOCAL_ID),
+    private void assertLoggedAndEnqueuedOnce() {
+        String eventId = "paypal:" + LOCAL_ID + ":" + CAPTURE_ID;
+        verify(events, times(1)).insertIfAbsent(any(), eq(eventId), eq(LOCAL_ID),
                 eq("PAYPAL"), eq("00"), eq(CAPTURE_ID), any());
+        verify(outbox, times(1)).insertIfAbsent(any(), eq(LOCAL_ID), eq(eventId), any());
     }
 
     private static String approvalResponse(String link) {

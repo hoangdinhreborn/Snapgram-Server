@@ -13,6 +13,8 @@ public record PaymentOrderResponse(
         Instant createdAt,
         Instant expiresAt,
         String provider,
-        boolean testMode
+        boolean testMode,
+        boolean needsManualReview,
+        String reviewNote
 ) {
 }

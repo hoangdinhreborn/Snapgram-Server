@@ -28,6 +28,16 @@ public class PaymentOrder {
     @Column(name = "provider_order_id", length = 64)
     private String providerOrderId;
 
+    /** Che do rieng cua provider (LIVE / SANDBOX cho PayPal; null cho VNPay/MoMo). */
+    @Column(name = "provider_mode", length = 16)
+    private String providerMode;
+
+    @Column(name = "needs_manual_review", nullable = false)
+    private boolean needsManualReview = false;
+
+    @Column(name = "review_note", length = 255)
+    private String reviewNote;
+
     @Column(name = "product_code", nullable = false, length = 64)
     private String productCode;
 

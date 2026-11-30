@@ -17,16 +17,24 @@ public class PaypalSandboxProperties {
     private boolean enabled;
     private String clientId;
     private String clientSecret;
+    private String webhookId;
     private long amountCents = 100;
     private String frontendUrl = "http://localhost:3000";
 
     public boolean isAvailable() {
-        return enabled && clientId != null && !clientId.isBlank()
-                && clientSecret != null && !clientSecret.isBlank() && amountCents > 0
-                && resultEndpoint() != null;
+        return enabled && hasCredentials() && amountCents > 0 && resultEndpoint() != null;
     }
 
-    URI resultEndpoint() {
+    public boolean hasCredentials() {
+        return clientId != null && !clientId.isBlank()
+                && clientSecret != null && !clientSecret.isBlank();
+    }
+
+    public boolean isWebhookReady() {
+        return hasCredentials() && webhookId != null && !webhookId.isBlank();
+    }
+
+    public URI resultEndpoint() {
         if (frontendUrl == null) {
             return null;
         }

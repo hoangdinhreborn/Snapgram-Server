@@ -28,6 +28,18 @@ public interface PaymentOrderRepository extends JpaRepository<PaymentOrder, UUID
     @Query("select p from PaymentOrder p where p.orderId = :orderId")
     Optional<PaymentOrder> findByOrderIdForUpdate(String orderId);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from PaymentOrder p where p.provider = :provider and p.providerOrderId = :providerOrderId")
+    Optional<PaymentOrder> findByProviderAndProviderOrderIdForUpdate(
+            @Param("provider") String provider,
+            @Param("providerOrderId") String providerOrderId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from PaymentOrder p where p.provider = :provider and p.providerTransactionNo = :providerTransactionNo")
+    Optional<PaymentOrder> findByProviderAndProviderTransactionNoForUpdate(
+            @Param("provider") String provider,
+            @Param("providerTransactionNo") String providerTransactionNo);
+
     Page<PaymentOrder> findByUserIdOrderByCreatedAtDesc(UUID userId, Pageable pageable);
 
     /**
