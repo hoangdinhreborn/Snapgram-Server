@@ -89,9 +89,10 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         String path = exchange.getRequest().getPath().value();
+        String method = exchange.getRequest().getMethod().name();
 
-        // Skip public paths
-        if (isPublicPath(path)) {
+        // Skip public paths (including POST-only PayPal REST webhook, verified by signature in payment-service)
+        if (isPublicPath(method, path)) {
             return chain.filter(exchange);
         }
 
@@ -198,6 +199,13 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
             }
         }
         return null;
+    }
+
+    private boolean isPublicPath(String method, String path) {
+        if ("POST".equalsIgnoreCase(method) && "/api/payments/paypal/webhook".equals(path)) {
+            return true;
+        }
+        return isPublicPath(path);
     }
 
     private boolean isPublicPath(String path) {

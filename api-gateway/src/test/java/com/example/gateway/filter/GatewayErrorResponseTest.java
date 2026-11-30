@@ -424,4 +424,27 @@ class GatewayErrorResponseTest {
         filter.filter(ex2, filterChain).block();
         assertThat(ex2.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
+
+    @Test
+    @DisplayName("JwtAuthenticationFilter opens only POST /api/payments/paypal/webhook without JWT")
+    void jwtFilter_PaypalWebhook_OnlyPostIsPublic() {
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(authWebClient, jwtPayloadUtil, objectMapper);
+        when(filterChain.filter(any())).thenReturn(Mono.empty());
+
+        MockServerWebExchange postWebhook = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/payments/paypal/webhook").build());
+        filter.filter(postWebhook, filterChain).block();
+        assertThat(postWebhook.getResponse().getStatusCode()).isNull();
+
+        for (MockServerHttpRequest protectedReq : new MockServerHttpRequest[]{
+                MockServerHttpRequest.get("/api/payments/paypal/webhook").build(),
+                MockServerHttpRequest.get("/api/payments/paypal/options").build(),
+                MockServerHttpRequest.post("/api/payments/paypal/create").build(),
+                MockServerHttpRequest.post("/api/payments/paypal/capture").build()
+        }) {
+            MockServerWebExchange ex = MockServerWebExchange.from(protectedReq);
+            filter.filter(ex, filterChain).block();
+            assertThat(ex.getResponse().getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+    }
 }

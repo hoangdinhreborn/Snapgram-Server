@@ -52,10 +52,19 @@ momo:
   timeout-seconds: ${MOMO_TIMEOUT_SECONDS:30}
 
 paypal:
+  live:
+    enabled: ${PAYPAL_LIVE_ENABLED:false}
+    client-id: ${PAYPAL_LIVE_CLIENT_ID:}
+    client-secret: ${PAYPAL_LIVE_CLIENT_SECRET:}
+    webhook-id: ${PAYPAL_LIVE_WEBHOOK_ID:}
+    merchant-id: ${PAYPAL_LIVE_MERCHANT_ID:}
+    amount-cents: ${PAYPAL_LIVE_BLUE_TICK_USD_CENTS:0}
+    frontend-url: ${FRONTEND_URL:http://localhost:3000}
   sandbox:
     enabled: ${PAYPAL_SANDBOX_ENABLED:false}
     client-id: ${PAYPAL_CLIENT_ID:}
     client-secret: ${PAYPAL_CLIENT_SECRET:}
+    webhook-id: ${PAYPAL_SANDBOX_WEBHOOK_ID:}
     amount-cents: ${PAYPAL_BLUE_TICK_USD_CENTS:100}
     frontend-url: ${FRONTEND_URL:http://localhost:3000}
 

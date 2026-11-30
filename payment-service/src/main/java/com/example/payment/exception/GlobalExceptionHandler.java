@@ -53,6 +53,13 @@ public class GlobalExceptionHandler {
                 .body(ErrorResponse.of(400, "ILLEGAL_STATE", "Bad Request", ex.getMessage()));
     }
 
+    @ExceptionHandler(InvalidWebhookSignatureException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidWebhook(InvalidWebhookSignatureException ex) {
+        log.warn("Rejected webhook request: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ErrorResponse.of(400, "INVALID_WEBHOOK_SIGNATURE", "Bad Request", "Invalid webhook signature"));
+    }
+
     @ExceptionHandler(PaypalUpstreamException.class)
     public ResponseEntity<ErrorResponse> handlePaypalUpstream(PaypalUpstreamException ex) {
         log.warn("{}", ex.getMessage());

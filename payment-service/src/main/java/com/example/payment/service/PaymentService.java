@@ -1,14 +1,18 @@
 package com.example.payment.service;
 
-import com.example.payment.adapter.paypal.PaypalSandboxGateway;
-import com.example.payment.adapter.paypal.PaypalSandboxGateway.CompletedCapture;
+import com.example.payment.adapter.paypal.PaypalGateway;
+import com.example.payment.adapter.paypal.PaypalGateway.CompletedCapture;
+import com.example.payment.adapter.paypal.PaypalMode;
+import com.example.payment.adapter.paypal.PaypalWebhookHeaders;
 import com.example.payment.dto.payment.CreatePaymentResponse;
 import com.example.payment.dto.payment.PaymentCallbackResult;
 import com.example.payment.dto.payment.PaymentOrderResponse;
 import com.example.payment.dto.payment.PaypalOptionsResponse;
 import com.example.payment.entity.PaymentOrder;
 import com.example.payment.entity.PaymentStatus;
+import com.example.payment.exception.InvalidWebhookSignatureException;
 import com.example.payment.exception.NotFoundException;
+import com.example.payment.exception.PaypalUpstreamException;
 import com.example.payment.port.PaymentCatalog;
 import com.example.payment.port.PaymentGateway;
 import com.example.payment.port.PaymentGatewayRegistry;
@@ -19,6 +23,7 @@ import com.example.payment.port.ProductPrice;
 import com.example.payment.repository.PaymentEventLogRepository;
 import com.example.payment.repository.PaymentOrderRepository;
 import com.example.payment.repository.PaymentOutboxRepository;
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,10 +33,12 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -45,7 +52,7 @@ public class PaymentService {
     private final PaymentCatalog catalog;
     private final PaymentGatewayRegistry gatewayRegistry;
     private final PaymentStateMachine stateMachine;
-    private final PaypalSandboxGateway paypal;
+    private final PaypalGateway paypal;
 
     @Value("${payment.pending-timeout-minutes:15}")
     private long pendingTimeoutMinutes;
@@ -70,17 +77,20 @@ public class PaymentService {
     }
 
     public PaypalOptionsResponse paypalOptions() {
-        return new PaypalOptionsResponse(paypal.isAvailable(), paypal.amountCents(), PaypalSandboxGateway.CURRENCY);
+        return paypal.options();
     }
 
     @Transactional
     public CreatePaymentResponse createPaypal(UUID userId, String productCode) {
         if (!"BLUE_TICK".equals(productCode)) {
-            throw new IllegalArgumentException("Unknown PayPal Sandbox product");
+            throw new IllegalArgumentException("Unknown PayPal product");
         }
-        ProductPrice sandboxPrice = new ProductPrice(productCode, paypal.amountCents(), PaypalSandboxGateway.CURRENCY);
-        PaymentOrder order = newOrder(userId, PaypalSandboxGateway.PROVIDER, sandboxPrice, Instant.now());
-        var created = paypal.create(order.getOrderId(), order.getAmount());
+        PaypalMode mode = paypal.activeMode()
+                .orElseThrow(() -> new IllegalStateException("PayPal is not enabled or configured"));
+        ProductPrice price = new ProductPrice(productCode, paypal.amountCents(mode), PaypalGateway.CURRENCY);
+        PaymentOrder order = newOrder(userId, PaypalGateway.PROVIDER, price, Instant.now());
+        order.setProviderMode(mode.name());
+        var created = paypal.create(mode, order.getOrderId(), order.getAmount());
         order.setProviderOrderId(created.providerOrderId());
         orderRepository.save(order);
         return toCreateResponse(order, created.approvalUrl());
@@ -90,22 +100,179 @@ public class PaymentService {
     public PaymentOrderResponse capturePaypal(UUID userId, String orderId, String token) {
         PaymentOrder order = orderRepository.findByOrderIdForUpdate(orderId)
                 .orElseThrow(() -> new NotFoundException("Order not found"));
-        if (!isTestMode(order) || !order.getUserId().equals(userId)) {
+        if (!isPaypal(order) || !order.getUserId().equals(userId)) {
             throw new NotFoundException("Order not found");
         }
         if (token == null || !token.equals(order.getProviderOrderId())) {
             throw new IllegalArgumentException("PayPal token does not match the payment order");
         }
-        if (order.getStatus() == PaymentStatus.SUCCESS) {
+        if (order.getStatus() == PaymentStatus.SUCCESS || order.getStatus() == PaymentStatus.REFUNDED) {
             return toResponse(order);
         }
         stateMachine.checkTransition(order.getStatus(), PaymentStatus.SUCCESS);
+        PaypalMode mode = paypalModeOf(order);
         // Expiry blocks a new charge, not recovery of an earlier completed capture.
         var capture = order.getStatus() == PaymentStatus.PENDING && order.getExpiredAt().isAfter(Instant.now())
-                ? paypal.capture(order.getProviderOrderId(), order.getOrderId(), order.getAmount())
-                : paypal.query(order.getProviderOrderId(), order.getOrderId(), order.getAmount());
+                ? paypal.capture(mode, order.getProviderOrderId(), order.getOrderId(), order.getAmount())
+                : paypal.query(mode, order.getProviderOrderId(), order.getOrderId(), order.getAmount());
         capture.ifPresent(result -> markPaypalSuccess(order, result));
         return toResponse(order);
+    }
+
+    /**
+     * Handles verified PayPal REST webhooks (Live or Sandbox depending on configured webhook mode).
+     * Always verifies the signature via PayPal's verify-webhook-signature API and cross-checks
+     * the order/capture/refund directly against PayPal's API for that exact mode before mutating local state.
+     */
+    @Transactional
+    public void handlePaypalWebhook(String rawBody, PaypalWebhookHeaders headers) {
+        PaypalMode mode = paypal.webhookMode().orElseThrow(PaypalUpstreamException::new);
+        JsonNode event = paypal.parseWebhookEvent(rawBody);
+        paypal.verifyWebhookSignature(mode, headers, event);
+
+        String eventId = nonBlank(event.path("id").asText());
+        String eventType = nonBlank(event.path("event_type").asText());
+        JsonNode resource = event.path("resource");
+        if (eventId == null || eventType == null || !resource.isObject()) {
+            throw new InvalidWebhookSignatureException("Malformed PayPal webhook payload");
+        }
+
+        switch (eventType) {
+            case "PAYMENT.CAPTURE.COMPLETED" -> handlePaypalCaptureCompletedWebhook(mode, eventId, resource);
+            case "PAYMENT.CAPTURE.REFUNDED" -> handlePaypalCaptureRefundedWebhook(mode, eventId, resource);
+            case "PAYMENT.CAPTURE.REVERSED" -> handlePaypalCaptureReversedWebhook(mode, eventId, resource);
+            default -> log.debug("Ignoring unsupported PayPal {} webhook eventType={} id={}", mode, eventType, eventId);
+        }
+    }
+
+    private void handlePaypalCaptureCompletedWebhook(PaypalMode mode, String eventId, JsonNode resource) {
+        String captureId = nonBlank(resource.path("id").asText());
+        String providerOrderId = nonBlank(resource.path("supplementary_data").path("related_ids").path("order_id").asText());
+        String customId = nonBlank(resource.path("custom_id").asText());
+
+        PaymentOrder order = findPaypalOrderForUpdate(mode, providerOrderId, captureId, customId).orElse(null);
+        if (order == null) {
+            log.warn("PayPal {} webhook {} (COMPLETED): no matching {} order found", mode, eventId, mode);
+            return;
+        }
+        if (providerOrderId != null && !providerOrderId.equals(order.getProviderOrderId())) {
+            log.warn("PayPal {} webhook {}: providerOrderId mismatch for order {}", mode, eventId, order.getOrderId());
+            return;
+        }
+        if (order.getStatus() == PaymentStatus.REFUNDED) {
+            log.info("PayPal {} webhook {}: ignoring delayed COMPLETED for already REFUNDED order {}",
+                    mode, eventId, order.getOrderId());
+            return;
+        }
+        if (order.getStatus() == PaymentStatus.SUCCESS) {
+            return;
+        }
+
+        var verified = paypal.query(mode, order.getProviderOrderId(), order.getOrderId(), order.getAmount());
+        if (verified.isEmpty()) {
+            log.warn("PayPal {} webhook {}: PayPal API reports order {} not completed",
+                    mode, eventId, order.getOrderId());
+            return;
+        }
+        if (captureId != null && !captureId.equals(verified.get().transactionId())) {
+            throw new PaypalUpstreamException();
+        }
+        markPaypalSuccess(order, verified.get());
+    }
+
+    private void handlePaypalCaptureRefundedWebhook(PaypalMode mode, String eventId, JsonNode resource) {
+        String refundId = nonBlank(resource.path("id").asText());
+        String captureId = firstNonBlank(
+                resource.path("supplementary_data").path("related_ids").path("capture_id").asText(),
+                PaypalGateway.extractCaptureIdFromLinks(resource.path("links")));
+        String providerOrderId = nonBlank(resource.path("supplementary_data").path("related_ids").path("order_id").asText());
+        String customId = nonBlank(resource.path("custom_id").asText());
+
+        PaymentOrder order = findPaypalOrderForUpdate(mode, providerOrderId, captureId, customId).orElse(null);
+        if (order == null || order.getProviderOrderId() == null || refundId == null) {
+            log.warn("PayPal {} webhook {} (REFUNDED): no matching {} order found", mode, eventId, mode);
+            return;
+        }
+
+        var verified = paypal.verifyRefund(
+                mode, refundId, captureId, order.getProviderOrderId(), order.getOrderId(), order.getAmount());
+        if (verified.fullRefund()) {
+            String refundEventId = "paypal:refund:" + order.getOrderId() + ":" + verified.refundId();
+            eventLogRepository.insertIfAbsent(
+                    UUID.randomUUID(), refundEventId, order.getOrderId(), PaypalGateway.PROVIDER,
+                    "REFUND", verified.refundId(), Instant.now());
+            if (order.getStatus() != PaymentStatus.REFUNDED) {
+                stateMachine.checkTransition(order.getStatus(), PaymentStatus.REFUNDED);
+                order.setStatus(PaymentStatus.REFUNDED);
+            }
+            if (order.getProviderTransactionNo() == null) {
+                order.setProviderTransactionNo(verified.captureId());
+            }
+            order.setNeedsManualReview(true);
+            order.setReviewNote(truncate("Full refund via PayPal (" + verified.refundId()
+                    + ") — review Blue Tick manually", 255));
+            orderRepository.save(order);
+            log.info("PayPal {} full refund recorded for order {} (refundId={}); manual Blue Tick review flagged",
+                    mode, order.getOrderId(), verified.refundId());
+        } else {
+            String partialEventId = "paypal:partial_refund:" + order.getOrderId() + ":" + verified.refundId();
+            eventLogRepository.insertIfAbsent(
+                    UUID.randomUUID(), partialEventId, order.getOrderId(), PaypalGateway.PROVIDER,
+                    "PREFUND", verified.refundId(), Instant.now());
+            order.setNeedsManualReview(true);
+            order.setReviewNote(truncate("Partial refund " + formatUsd(verified.refundCents())
+                    + " USD via PayPal (" + verified.refundId() + ") — reconcile manually", 255));
+            orderRepository.save(order);
+            log.info("PayPal {} partial refund recorded for order {} (refundId={}, cents={}); status kept {}",
+                    mode, order.getOrderId(), verified.refundId(), verified.refundCents(), order.getStatus());
+        }
+    }
+
+    private void handlePaypalCaptureReversedWebhook(PaypalMode mode, String eventId, JsonNode resource) {
+        String captureId = nonBlank(resource.path("id").asText());
+        String providerOrderId = nonBlank(resource.path("supplementary_data").path("related_ids").path("order_id").asText());
+        String customId = nonBlank(resource.path("custom_id").asText());
+
+        PaymentOrder order = findPaypalOrderForUpdate(mode, providerOrderId, captureId, customId).orElse(null);
+        if (order == null || order.getProviderOrderId() == null) {
+            log.warn("PayPal {} webhook {} (REVERSED): no matching {} order found", mode, eventId, mode);
+            return;
+        }
+
+        var verified = paypal.verifyReversal(
+                mode, captureId, order.getProviderOrderId(), order.getOrderId(), order.getAmount());
+        String reversedEventId = "paypal:reversed:" + order.getOrderId() + ":" + verified.captureId();
+        eventLogRepository.insertIfAbsent(
+                UUID.randomUUID(), reversedEventId, order.getOrderId(), PaypalGateway.PROVIDER,
+                "REVERSED", verified.captureId(), Instant.now());
+        if (order.getStatus() != PaymentStatus.REFUNDED) {
+            stateMachine.checkTransition(order.getStatus(), PaymentStatus.REFUNDED);
+            order.setStatus(PaymentStatus.REFUNDED);
+        }
+        if (order.getProviderTransactionNo() == null) {
+            order.setProviderTransactionNo(verified.captureId());
+        }
+        order.setNeedsManualReview(true);
+        order.setReviewNote(truncate("Payment reversed via PayPal (" + verified.captureId()
+                + ") — review Blue Tick manually", 255));
+        orderRepository.save(order);
+        log.info("PayPal {} reversal recorded for order {} (captureId={}); manual Blue Tick review flagged",
+                mode, order.getOrderId(), verified.captureId());
+    }
+
+    private Optional<PaymentOrder> findPaypalOrderForUpdate(PaypalMode mode, String providerOrderId,
+                                                            String captureId, String customId) {
+        Optional<PaymentOrder> found = Optional.empty();
+        if (providerOrderId != null) {
+            found = orderRepository.findByProviderAndProviderOrderIdForUpdate(PaypalGateway.PROVIDER, providerOrderId);
+        }
+        if (found.isEmpty() && captureId != null) {
+            found = orderRepository.findByProviderAndProviderTransactionNoForUpdate(PaypalGateway.PROVIDER, captureId);
+        }
+        if (found.isEmpty() && customId != null) {
+            found = orderRepository.findByOrderIdForUpdate(customId);
+        }
+        return found.filter(order -> isPaypal(order) && paypalModeOf(order) == mode);
     }
 
     private PaymentOrder newOrder(UUID userId, String provider, ProductPrice product, Instant now) {
@@ -146,8 +313,8 @@ public class PaymentService {
                 outcome = IpnOutcome.ORDER_NOT_FOUND;
             } else if (callback.amount() != order.getAmount()) {
                 outcome = IpnOutcome.INVALID_AMOUNT;
-            } else if (order.getStatus() == PaymentStatus.SUCCESS) {
-                // Idempotent: don da thanh cong, bao provider dung retry
+            } else if (order.getStatus() == PaymentStatus.SUCCESS || order.getStatus() == PaymentStatus.REFUNDED) {
+                // Idempotent: don da thanh cong/hoan tien, bao provider dung retry
                 outcome = IpnOutcome.ALREADY_CONFIRMED;
             } else if (callback.isSuccessCode()) {
                 if (order.getStatus() != PaymentStatus.PENDING) {
@@ -224,8 +391,8 @@ public class PaymentService {
     }
 
     /**
-     * Admin doi chieu thu cong voi provider (VNPay QueryDR / MoMo query) khi IPN that lac.
-     * Chi cho phep tu PENDING/EXPIRED/FAILED. IPN binh thuong khong dung ham nay.
+     * Admin doi chieu thu cong voi provider (VNPay QueryDR / MoMo query / PayPal GET order)
+     * khi IPN/webhook that lac. Chi cho phep tu PENDING/EXPIRED/FAILED.
      */
     @Transactional
     public PaymentOrderResponse reconcile(String orderId) {
@@ -240,10 +407,11 @@ public class PaymentService {
             throw new IllegalStateException("Order cannot be reconciled from status " + order.getStatus());
         }
 
-        if (isTestMode(order)) {
+        if (isPaypal(order)) {
+            PaypalMode mode = paypalModeOf(order);
             // Query only: reconcile must not initiate a capture on behalf of the buyer.
-            var capture = paypal.query(order.getProviderOrderId(), order.getOrderId(), order.getAmount())
-                    .orElseThrow(() -> new IllegalStateException("PayPal Sandbox reports no completed capture"));
+            var capture = paypal.query(mode, order.getProviderOrderId(), order.getOrderId(), order.getAmount())
+                    .orElseThrow(() -> new IllegalStateException("PayPal " + mode + " reports no completed capture"));
             markPaypalSuccess(order, capture);
             return toResponse(order);
         }
@@ -271,7 +439,8 @@ public class PaymentService {
 
     private void markPaypalSuccess(PaymentOrder order, CompletedCapture capture) {
         stateMachine.checkTransition(order.getStatus(), PaymentStatus.SUCCESS);
-        markSuccess(order, "00", capture.transactionId(), PaypalSandboxGateway.PROVIDER, capture.payDate(),
+        String channel = paypalModeOf(order) == PaypalMode.LIVE ? "PAYPAL_LIVE" : "PAYPAL_SANDBOX";
+        markSuccess(order, "00", capture.transactionId(), channel, capture.payDate(),
                 logEventId(order.getProvider(), order.getOrderId(), capture.transactionId()));
     }
 
@@ -286,9 +455,8 @@ public class PaymentService {
         order.setProviderChannel(channel);
         order.setProviderPayDate(payDate);
         order.setProviderTransactionNo(transactionNo);
-        // eventId stable, sinh 1 lan duy nhat
-        boolean testMode = isTestMode(order);
-        if (!testMode && order.getCompletedEventId() == null) {
+        // eventId stable, sinh 1 lan duy nhat cho moi don SUCCESS (ke ca PayPal Sandbox cho luong demo)
+        if (order.getCompletedEventId() == null) {
             order.setCompletedEventId(UUID.randomUUID().toString());
         }
         orderRepository.save(order);
@@ -302,14 +470,12 @@ public class PaymentService {
 
         // Cung transaction voi event log: Kafka loi thi dispatcher gui lai tu outbox,
         // khong con canh event log da ghi ma event bi mat.
-        if (!testMode) {
-            outboxRepository.insertIfAbsent(
-                    UUID.randomUUID(), order.getOrderId(), logEventId, Instant.now());
-        }
+        outboxRepository.insertIfAbsent(
+                UUID.randomUUID(), order.getOrderId(), logEventId, Instant.now());
         return true;
     }
 
-    /** Event id stable theo provider: vnpay:{orderId}:{txn} — dung cho ca IPN va reconcile. */
+    /** Event id stable theo provider: vnpay:{orderId}:{txn} — dung cho ca IPN, webhook va reconcile. */
     private String logEventId(String provider, String orderId, String transactionNo) {
         return provider.toLowerCase(Locale.ROOT) + ":" + orderId + ":" + (transactionNo == null ? "" : transactionNo);
     }
@@ -318,11 +484,37 @@ public class PaymentService {
         return new PaymentOrderResponse(
                 order.getId(), order.getOrderId(), order.getProductCode(),
                 order.getAmount(), order.getCurrency(),
-                order.getStatus().name(), order.getCreatedAt(), order.getExpiredAt(), order.getProvider(), isTestMode(order));
+                order.getStatus().name(), order.getCreatedAt(), order.getExpiredAt(),
+                order.getProvider(), isTestMode(order),
+                order.isNeedsManualReview(), order.getReviewNote());
+    }
+
+    private static boolean isPaypal(PaymentOrder order) {
+        return PaypalGateway.PROVIDER.equalsIgnoreCase(order.getProvider());
+    }
+
+    private static PaypalMode paypalModeOf(PaymentOrder order) {
+        return PaypalMode.fromStored(order.getProviderMode());
     }
 
     private static boolean isTestMode(PaymentOrder order) {
-        // Every PayPal order uses the pinned Sandbox flow, even if the feature is later disabled.
-        return PaypalSandboxGateway.PROVIDER.equalsIgnoreCase(order.getProvider());
+        return isPaypal(order) && paypalModeOf(order).isTestMode();
+    }
+
+    private static String nonBlank(String value) {
+        return (value == null || value.isBlank()) ? null : value.trim();
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        String a = nonBlank(first);
+        return a != null ? a : nonBlank(second);
+    }
+
+    private static String formatUsd(long cents) {
+        return BigDecimal.valueOf(cents, 2).toPlainString();
+    }
+
+    private static String truncate(String value, int maxLen) {
+        return value.length() <= maxLen ? value : value.substring(0, maxLen);
     }
 }

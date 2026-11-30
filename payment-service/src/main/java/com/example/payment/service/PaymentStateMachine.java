@@ -18,9 +18,11 @@ public class PaymentStateMachine {
             case PENDING -> to == PaymentStatus.SUCCESS
                     || to == PaymentStatus.FAILED
                     || to == PaymentStatus.EXPIRED
-                    || to == PaymentStatus.CANCELLED;
+                    || to == PaymentStatus.CANCELLED
+                    || to == PaymentStatus.REFUNDED;
             case SUCCESS -> to == PaymentStatus.REFUNDED;
-            case EXPIRED, FAILED, CANCELLED -> to == PaymentStatus.SUCCESS;
+            case EXPIRED, FAILED, CANCELLED -> to == PaymentStatus.SUCCESS
+                    || to == PaymentStatus.REFUNDED;
             case REFUNDED -> false;
         };
     }
