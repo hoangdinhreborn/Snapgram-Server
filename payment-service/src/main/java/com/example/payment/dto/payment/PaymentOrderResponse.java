@@ -11,6 +11,8 @@ public record PaymentOrderResponse(
         String currency,
         String status,
         Instant createdAt,
-        Instant expiresAt
+        Instant expiresAt,
+        String provider,
+        boolean testMode
 ) {
 }

@@ -40,7 +40,7 @@ public class AdminPaymentController {
 
     /**
      * POST /api/admin/payments/{orderId}/reconcile — doi chieu thu cong voi provider
-     * (VNPay QueryDR / MoMo query) khi IPN that lac. Chi admin.
+     * (VNPay QueryDR / MoMo query / PayPal Sandbox GET order). Chi admin.
      */
     @PostMapping("/{orderId}/reconcile")
     public ResponseEntity<PaymentOrderResponse> reconcile(@PathVariable String orderId) {

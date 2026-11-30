@@ -1,5 +1,6 @@
 package com.example.payment.config;
 
+import com.example.payment.adapter.paypal.PaypalSandboxGateway;
 import com.example.payment.entity.PaymentOrder;
 import com.example.payment.entity.PaymentStatus;
 import com.example.payment.exception.NotFoundException;
@@ -45,6 +46,9 @@ public class PaymentReconcileScheduler {
             String provider = properties.getProvider() == null
                     ? "MOMO"
                     : properties.getProvider().trim().toUpperCase(Locale.ROOT);
+            if (PaypalSandboxGateway.PROVIDER.equals(provider)) {
+                return; // PayPal Sandbox reconciliation is admin-only.
+            }
             Instant now = Instant.now();
             Instant cutoff = now.minusSeconds(Math.max(0, properties.getMinAgeSeconds()));
             Instant expiredCutoff = now.minusSeconds(Math.max(0, properties.getExpiredGraceSeconds()));

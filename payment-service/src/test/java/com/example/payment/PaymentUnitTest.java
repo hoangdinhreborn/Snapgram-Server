@@ -150,6 +150,22 @@ class PaymentUnitTest {
         verify(fixture.outboxRepository, never()).insertIfAbsent(any(), anyString(), anyString(), any());
     }
 
+    @Test
+    void signedIpnCannotMutateAnotherProvidersOrder() {
+        for (String provider : new String[]{"VNPAY", "PAYPAL"}) {
+            PaymentOrder order = order(PaymentStatus.PENDING);
+            order.setProvider(provider);
+            var fixture = ipnFixture(order, PaymentCallbackResult.valid(
+                    "order1", 199_000L, "00", null, "txn1", "web", Instant.now()));
+
+            fixture.service.handleIpn("MOMO", Map.of());
+
+            assertEquals(PaymentStatus.PENDING, order.getStatus());
+            verify(fixture.gateway).ipnAck(IpnOutcome.ORDER_NOT_FOUND);
+            org.mockito.Mockito.verifyNoInteractions(fixture.eventLogRepository, fixture.outboxRepository);
+        }
+    }
+
     private record IpnFixture(PaymentService service, PaymentGateway gateway,
                               PaymentEventLogRepository eventLogRepository,
                               PaymentOutboxRepository outboxRepository) {
@@ -168,7 +184,7 @@ class PaymentUnitTest {
         when(gateway.ipnAck(any())).thenReturn(Map.of("resultCode", "0"));
 
         PaymentService service = new PaymentService(orderRepository, eventLogRepository, outboxRepository,
-                null, registry, new PaymentStateMachine());
+                null, registry, new PaymentStateMachine(), null);
         return new IpnFixture(service, gateway, eventLogRepository, outboxRepository);
     }
 
@@ -187,7 +203,7 @@ class PaymentUnitTest {
         when(repo.expireOverdue(eq(PaymentStatus.PENDING), eq(PaymentStatus.EXPIRED), any(Instant.class)))
                 .thenReturn(2);
         PaymentService service = new PaymentService(repo, null, null, null, null,
-                new PaymentStateMachine());
+                new PaymentStateMachine(), null);
         assertEquals(2, service.expireOverduePayments());
     }
 
