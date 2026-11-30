@@ -75,12 +75,12 @@ public class ChatRealtimeService {
         emit(targets, TYPE_READ_RECEIPT, data);
     }
 
-    /** Báo tin nhắn đã bị xoá. */
-    public void broadcastMessageDeleted(UUID conversationId, UUID messageId) {
+    /** Send the recall event to the recipients collected in the recall transaction. */
+    public void broadcastMessageDeleted(UUID conversationId, UUID messageId, List<UUID> recipients) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("conversationId", conversationId.toString());
         data.put("messageId", messageId.toString());
-        emit(activeMemberIds(conversationId), TYPE_MESSAGE_DELETED, data);
+        emit(recipients, TYPE_MESSAGE_DELETED, data);
     }
 
     private List<UUID> activeMemberIds(UUID conversationId) {
