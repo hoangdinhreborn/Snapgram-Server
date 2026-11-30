@@ -19,4 +19,5 @@ public class MessageResponse {
     private String content;
     private String mediaUrl;
     private Instant createdAt;
+    private boolean recalled;
 }

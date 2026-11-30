@@ -24,6 +24,8 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -167,18 +169,12 @@ public class ChatService {
         int safeSize = Math.min(Math.max(size, 1), MAX_PAGE_SIZE);
         Pageable pageable = PageRequest.of(Math.max(page, 0), safeSize);
 
-        Page<Message> messages;
-        if (before != null && !before.isBlank()) {
-            Instant cursor = messageRepository.findById(parseUuid(before))
-                    .map(Message::getCreatedAt)
-                    .orElse(null);
-            messages = cursor == null
-                    ? messageRepository.findByConversationIdAndIsDeletedFalseOrderByCreatedAtDesc(conversationId, pageable)
-                    : messageRepository.findByConversationIdAndIsDeletedFalseAndCreatedAtBeforeOrderByCreatedAtDesc(
-                            conversationId, cursor, pageable);
-        } else {
-            messages = messageRepository.findByConversationIdAndIsDeletedFalseOrderByCreatedAtDesc(conversationId, pageable);
-        }
+        Optional<Message> cursor = before == null || before.isBlank()
+                ? Optional.empty()
+                : messageRepository.findByIdAndConversationId(parseUuid(before), conversationId);
+        Page<Message> messages = cursor
+                .map(m -> messageRepository.findPageBefore(conversationId, m.getCreatedAt(), m.getId(), pageable))
+                .orElseGet(() -> messageRepository.findByConversationIdOrderByCreatedAtDescIdDesc(conversationId, pageable));
 
         // Repository trả mới → cũ; đảo lại thành cũ → mới cho UI chat.
         List<MessageResponse> content = new ArrayList<>(messages.getContent().stream()
@@ -246,18 +242,31 @@ public class ChatService {
     public void deleteMessage(UUID conversationId, UUID messageId, UUID requesterId) {
         requireMember(conversationId, requesterId);
 
-        Message message = messageRepository.findByIdAndConversationId(messageId, conversationId)
+        UUID senderId = messageRepository.findSenderId(messageId, conversationId)
                 .orElseThrow(() -> new NotFoundException("Không tìm thấy tin nhắn"));
 
-        if (!message.getSenderId().equals(requesterId)) {
+        if (!senderId.equals(requesterId)) {
             throw new AccessDeniedException("Chỉ người gửi mới được xoá tin nhắn");
         }
 
-        message.setDeleted(true);
-        message.setEditedAt(Instant.now());
-        messageRepository.save(message);
+        if (messageRepository.recallIfLive(messageId, conversationId, requesterId, Instant.now()) == 0) {
+            return;
+        }
 
-        realtimeService.broadcastMessageDeleted(conversationId, messageId);
+        List<UUID> recipients = memberRepository.findByConversationIdAndLeftAtIsNull(conversationId).stream()
+                .map(ConversationMember::getUserId)
+                .toList();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    realtimeService.broadcastMessageDeleted(conversationId, messageId, recipients);
+                } catch (RuntimeException e) {
+                    // Best-effort realtime: a notification failure must not report a failed recall.
+                    log.warn("Could not broadcast recall for message {}", messageId, e);
+                }
+            }
+        });
     }
 
     // ---- Đã đọc / đang nhập ----
@@ -269,7 +278,7 @@ public class ChatService {
         Message target = lastReadMessageId != null
                 ? messageRepository.findByIdAndConversationId(lastReadMessageId, conversationId)
                     .orElseThrow(() -> new NotFoundException("Tin nhắn không thuộc hội thoại này"))
-                : messageRepository.findFirstByConversationIdAndIsDeletedFalseOrderByCreatedAtDesc(conversationId)
+                : messageRepository.findFirstByConversationIdOrderByCreatedAtDescIdDesc(conversationId)
                     .orElse(null);
 
         if (target == null) {
@@ -399,7 +408,7 @@ public class ChatService {
                 .collect(Collectors.toList());
 
         MessageResponse lastMessage = messageRepository
-                .findFirstByConversationIdAndIsDeletedFalseOrderByCreatedAtDesc(conversation.getId())
+                .findFirstByConversationIdOrderByCreatedAtDescIdDesc(conversation.getId())
                 .map(this::toMessageResponse)
                 .orElse(null);
 
@@ -444,8 +453,9 @@ public class ChatService {
                 .conversationId(m.getConversationId().toString())
                 .senderId(m.getSenderId().toString())
                 .type(m.getType())
-                .content(m.getContent())
-                .mediaUrl(m.getMediaUrl())
+                .recalled(m.isDeleted())
+                .content(m.isDeleted() ? null : m.getContent())
+                .mediaUrl(m.isDeleted() ? null : m.getMediaUrl())
                 .createdAt(m.getCreatedAt())
                 .build();
     }
