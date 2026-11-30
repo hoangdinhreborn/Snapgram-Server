@@ -14,7 +14,8 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ErrorResponse> handleValidation(MethodArgumentNotValidException ex) {
-        log.warn("Validation failed: {}", ex.getMessage());
+        // Do not include rejected field values (e.g., a PayPal approval token) in logs.
+        log.warn("Request validation failed ({} errors)", ex.getErrorCount());
         return ResponseEntity.badRequest()
                 .body(ErrorResponse.of(400, "VALIDATION_FAILED", "Bad Request", "Request contains invalid fields"));
     }
@@ -50,6 +51,13 @@ public class GlobalExceptionHandler {
         log.warn("Illegal state: {}", ex.getMessage());
         return ResponseEntity.badRequest()
                 .body(ErrorResponse.of(400, "ILLEGAL_STATE", "Bad Request", ex.getMessage()));
+    }
+
+    @ExceptionHandler(PaypalUpstreamException.class)
+    public ResponseEntity<ErrorResponse> handlePaypalUpstream(PaypalUpstreamException ex) {
+        log.warn("{}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(ErrorResponse.of(502, "PAYPAL_UPSTREAM_ERROR", "Bad Gateway", ex.getMessage()));
     }
 
     @ExceptionHandler(Exception.class)

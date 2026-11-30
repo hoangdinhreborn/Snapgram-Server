@@ -1,8 +1,11 @@
 package com.example.payment.service;
 
+import com.example.payment.adapter.paypal.PaypalSandboxGateway;
+import com.example.payment.adapter.paypal.PaypalSandboxGateway.CompletedCapture;
 import com.example.payment.dto.payment.CreatePaymentResponse;
 import com.example.payment.dto.payment.PaymentCallbackResult;
 import com.example.payment.dto.payment.PaymentOrderResponse;
+import com.example.payment.dto.payment.PaypalOptionsResponse;
 import com.example.payment.entity.PaymentOrder;
 import com.example.payment.entity.PaymentStatus;
 import com.example.payment.exception.NotFoundException;
@@ -42,6 +45,7 @@ public class PaymentService {
     private final PaymentCatalog catalog;
     private final PaymentGatewayRegistry gatewayRegistry;
     private final PaymentStateMachine stateMachine;
+    private final PaypalSandboxGateway paypal;
 
     @Value("${payment.pending-timeout-minutes:15}")
     private long pendingTimeoutMinutes;
@@ -50,19 +54,8 @@ public class PaymentService {
     public CreatePaymentResponse createPayment(UUID userId, String productCode, String clientIp, String provider) {
         PaymentGateway gateway = gatewayRegistry.get(provider);
         ProductPrice product = catalog.getProduct(productCode);
-
-        PaymentOrder order = new PaymentOrder();
-        order.setUserId(userId);
-        // TxnRef: hex 32 ky tu, unique + kho doan
-        order.setOrderId(UUID.randomUUID().toString().replace("-", ""));
-        order.setProvider(gateway.provider());
-        order.setProductCode(product.productCode());
-        order.setAmount(product.amount());
-        order.setCurrency(product.currency());
-        order.setOrderInfo("Thanh toan " + product.productCode());
-        order.setStatus(PaymentStatus.PENDING);
         Instant now = Instant.now();
-        order.setExpiredAt(now.plusSeconds(pendingTimeoutMinutes * 60L));
+        PaymentOrder order = newOrder(userId, gateway.provider(), product, now);
         orderRepository.save(order);
 
         String paymentUrl = gateway.createPayment(new PaymentGateway.CreatePaymentCommand(
@@ -73,13 +66,69 @@ public class PaymentService {
                 now,
                 order.getExpiredAt()));
 
-        return new CreatePaymentResponse(
-                order.getOrderId(), paymentUrl, order.getStatus().name(), order.getExpiredAt());
+        return toCreateResponse(order, paymentUrl);
+    }
+
+    public PaypalOptionsResponse paypalOptions() {
+        return new PaypalOptionsResponse(paypal.isAvailable(), paypal.amountCents(), PaypalSandboxGateway.CURRENCY);
+    }
+
+    @Transactional
+    public CreatePaymentResponse createPaypal(UUID userId, String productCode) {
+        if (!"BLUE_TICK".equals(productCode)) {
+            throw new IllegalArgumentException("Unknown PayPal Sandbox product");
+        }
+        ProductPrice sandboxPrice = new ProductPrice(productCode, paypal.amountCents(), PaypalSandboxGateway.CURRENCY);
+        PaymentOrder order = newOrder(userId, PaypalSandboxGateway.PROVIDER, sandboxPrice, Instant.now());
+        var created = paypal.create(order.getOrderId(), order.getAmount());
+        order.setProviderOrderId(created.providerOrderId());
+        orderRepository.save(order);
+        return toCreateResponse(order, created.approvalUrl());
+    }
+
+    @Transactional
+    public PaymentOrderResponse capturePaypal(UUID userId, String orderId, String token) {
+        PaymentOrder order = orderRepository.findByOrderIdForUpdate(orderId)
+                .orElseThrow(() -> new NotFoundException("Order not found"));
+        if (!isTestMode(order) || !order.getUserId().equals(userId)) {
+            throw new NotFoundException("Order not found");
+        }
+        if (token == null || !token.equals(order.getProviderOrderId())) {
+            throw new IllegalArgumentException("PayPal token does not match the payment order");
+        }
+        if (order.getStatus() == PaymentStatus.SUCCESS) {
+            return toResponse(order);
+        }
+        stateMachine.checkTransition(order.getStatus(), PaymentStatus.SUCCESS);
+        // Expiry blocks a new charge, not recovery of an earlier completed capture.
+        var capture = order.getStatus() == PaymentStatus.PENDING && order.getExpiredAt().isAfter(Instant.now())
+                ? paypal.capture(order.getProviderOrderId(), order.getOrderId(), order.getAmount())
+                : paypal.query(order.getProviderOrderId(), order.getOrderId(), order.getAmount());
+        capture.ifPresent(result -> markPaypalSuccess(order, result));
+        return toResponse(order);
+    }
+
+    private PaymentOrder newOrder(UUID userId, String provider, ProductPrice product, Instant now) {
+        PaymentOrder order = new PaymentOrder();
+        order.setUserId(userId);
+        order.setOrderId(UUID.randomUUID().toString().replace("-", ""));
+        order.setProvider(provider);
+        order.setProductCode(product.productCode());
+        order.setAmount(product.amount());
+        order.setCurrency(product.currency());
+        order.setOrderInfo("Thanh toan " + product.productCode());
+        order.setStatus(PaymentStatus.PENDING);
+        order.setExpiredAt(now.plusSeconds(pendingTimeoutMinutes * 60L));
+        return order;
+    }
+
+    private CreatePaymentResponse toCreateResponse(PaymentOrder order, String paymentUrl) {
+        return new CreatePaymentResponse(order.getOrderId(), paymentUrl, order.getStatus().name(),
+                order.getExpiredAt(), order.getProvider(), isTestMode(order));
     }
 
     /**
-     * Xu ly IPN tu provider (VNPay GET, MoMo POST JSON). Nguon duy nhat duoc phep
-     * chuyen PENDING -> SUCCESS. Tra ve ack theo format provider (RspCode / resultCode).
+     * Xử lý IPN từ VNPay/MoMo, trả ack theo format provider (RspCode / resultCode).
      */
     @Transactional
     public Map<String, String> handleIpn(String provider, Map<String, String> params) {
@@ -92,7 +141,8 @@ public class PaymentService {
             outcome = IpnOutcome.INVALID_SIGNATURE;
         } else {
             PaymentOrder order = orderRepository.findByOrderIdForUpdate(callback.orderId()).orElse(null);
-            if (order == null) {
+            if (order == null || !provider.equalsIgnoreCase(order.getProvider())) {
+                // Do not expose or modify another provider's order, even with a valid signature.
                 outcome = IpnOutcome.ORDER_NOT_FOUND;
             } else if (callback.amount() != order.getAmount()) {
                 outcome = IpnOutcome.INVALID_AMOUNT;
@@ -190,6 +240,14 @@ public class PaymentService {
             throw new IllegalStateException("Order cannot be reconciled from status " + order.getStatus());
         }
 
+        if (isTestMode(order)) {
+            // Query only: reconcile must not initiate a capture on behalf of the buyer.
+            var capture = paypal.query(order.getProviderOrderId(), order.getOrderId(), order.getAmount())
+                    .orElseThrow(() -> new IllegalStateException("PayPal Sandbox reports no completed capture"));
+            markPaypalSuccess(order, capture);
+            return toResponse(order);
+        }
+
         PaymentGateway gateway = gatewayRegistry.get(order.getProvider());
         String provider = gateway.provider();
         QueryResult result = gateway.queryTransaction(
@@ -211,6 +269,12 @@ public class PaymentService {
         return toResponse(order);
     }
 
+    private void markPaypalSuccess(PaymentOrder order, CompletedCapture capture) {
+        stateMachine.checkTransition(order.getStatus(), PaymentStatus.SUCCESS);
+        markSuccess(order, "00", capture.transactionId(), PaypalSandboxGateway.PROVIDER, capture.payDate(),
+                logEventId(order.getProvider(), order.getOrderId(), capture.transactionId()));
+    }
+
     /**
      * Chuyen order sang SUCCESS + ghi event log (idempotency) + outbox event.
      * Tra ve false neu event log trung (race) — caller coi nhu da xu ly.
@@ -223,7 +287,8 @@ public class PaymentService {
         order.setProviderPayDate(payDate);
         order.setProviderTransactionNo(transactionNo);
         // eventId stable, sinh 1 lan duy nhat
-        if (order.getCompletedEventId() == null) {
+        boolean testMode = isTestMode(order);
+        if (!testMode && order.getCompletedEventId() == null) {
             order.setCompletedEventId(UUID.randomUUID().toString());
         }
         orderRepository.save(order);
@@ -237,8 +302,10 @@ public class PaymentService {
 
         // Cung transaction voi event log: Kafka loi thi dispatcher gui lai tu outbox,
         // khong con canh event log da ghi ma event bi mat.
-        outboxRepository.insertIfAbsent(
-                UUID.randomUUID(), order.getOrderId(), logEventId, Instant.now());
+        if (!testMode) {
+            outboxRepository.insertIfAbsent(
+                    UUID.randomUUID(), order.getOrderId(), logEventId, Instant.now());
+        }
         return true;
     }
 
@@ -251,6 +318,11 @@ public class PaymentService {
         return new PaymentOrderResponse(
                 order.getId(), order.getOrderId(), order.getProductCode(),
                 order.getAmount(), order.getCurrency(),
-                order.getStatus().name(), order.getCreatedAt(), order.getExpiredAt());
+                order.getStatus().name(), order.getCreatedAt(), order.getExpiredAt(), order.getProvider(), isTestMode(order));
+    }
+
+    private static boolean isTestMode(PaymentOrder order) {
+        // Every PayPal order uses the pinned Sandbox flow, even if the feature is later disabled.
+        return PaypalSandboxGateway.PROVIDER.equalsIgnoreCase(order.getProvider());
     }
 }

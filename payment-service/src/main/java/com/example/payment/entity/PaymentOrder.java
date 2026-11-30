@@ -25,6 +25,9 @@ public class PaymentOrder {
     @Column(nullable = false, length = 32)
     private String provider = "VNPAY";
 
+    @Column(name = "provider_order_id", length = 64)
+    private String providerOrderId;
+
     @Column(name = "product_code", nullable = false, length = 64)
     private String productCode;
 

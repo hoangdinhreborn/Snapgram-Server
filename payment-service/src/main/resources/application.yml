@@ -51,6 +51,14 @@ momo:
   lang: ${MOMO_LANG:vi}
   timeout-seconds: ${MOMO_TIMEOUT_SECONDS:30}
 
+paypal:
+  sandbox:
+    enabled: ${PAYPAL_SANDBOX_ENABLED:false}
+    client-id: ${PAYPAL_CLIENT_ID:}
+    client-secret: ${PAYPAL_CLIENT_SECRET:}
+    amount-cents: ${PAYPAL_BLUE_TICK_USD_CENTS:100}
+    frontend-url: ${FRONTEND_URL:http://localhost:3000}
+
 payment:
   kafka:
     topic-completed: ${PAYMENT_TOPIC_COMPLETED:payment.completed}
