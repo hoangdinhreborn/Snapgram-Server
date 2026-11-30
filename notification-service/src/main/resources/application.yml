@@ -1,6 +1,10 @@
 server:
   port: 8086
 
+app:
+  auth:
+    url: ${AUTH_SERVICE_URL:http://localhost:8081}
+
 spring:
   application:
     name: notification-service
