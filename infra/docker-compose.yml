@@ -371,7 +371,10 @@ services:
       DB_URL: jdbc:postgresql://postgres-notification:5432/snapgram
       REDIS_HOST: redis
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      AUTH_SERVICE_URL: http://auth-service:8081
     depends_on:
+      auth-service:
+        condition: service_healthy
       postgres-notification:
         condition: service_healthy
       redis:
