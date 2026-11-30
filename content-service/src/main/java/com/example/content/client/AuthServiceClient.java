@@ -163,6 +163,24 @@ public class AuthServiceClient {
         return result;
     }
 
+    /** Empty optional means no trustworthy response (as opposed to a successful zero-match lookup). */
+    public Optional<List<UserSummary>> resolveMentions(UUID viewerId, List<String> usernames, List<UUID> userIds) {
+        try {
+            return Optional.ofNullable(restClient.post()
+                    .uri("/api/users/internal/resolve-mentions")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.APPLICATION_JSON)
+                    .body(new ResolveMentionsRequest(viewerId, usernames, userIds))
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<List<UserSummary>>() {}));
+        } catch (Exception e) {
+            log.warn("Auth mention lookup failed: {}", e.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    private record ResolveMentionsRequest(UUID viewerId, List<String> usernames, List<UUID> userIds) {}
+
     public UserSummary getUserSummary(UUID userId) {
         if (userId == null) return null;
         Map<UUID, UserSummary> map = getUsersSummaryMap(List.of(userId));

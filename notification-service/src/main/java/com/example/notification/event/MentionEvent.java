@@ -16,6 +16,7 @@ import java.time.Instant;
 public class MentionEvent {
     private String mentionedUserId;
     private String postId;
+    private String commentId;
     private String authorId;
     private Instant createdAt;
 }

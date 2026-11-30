@@ -153,8 +153,33 @@ public class UserService {
         if (userIds == null || userIds.isEmpty()) {
             return Collections.emptyList();
         }
-        Set<UUID> uniqueIds = new HashSet<>(userIds);
-        List<AuthUser> users = userRepository.findAllById(uniqueIds);
+        return visibleSummaries(viewerId, userRepository.findAllById(new HashSet<>(userIds)));
+    }
+
+    @Transactional(readOnly = true)
+    public List<UserSummaryDto> resolveMentions(UUID viewerId, List<String> usernames, List<UUID> userIds) {
+        Map<UUID, AuthUser> candidates = new LinkedHashMap<>();
+        if (!usernames.isEmpty()) {
+            Map<String, AuthUser> byUsername = new HashMap<>();
+            userRepository.findByUsernameIn(usernames).forEach(user -> byUsername.put(user.getUsername(), user));
+            for (String username : usernames) {
+                AuthUser user = byUsername.get(username);
+                if (user != null) candidates.put(user.getId(), user);
+            }
+        }
+        if (!userIds.isEmpty()) {
+            Map<UUID, AuthUser> byId = new HashMap<>();
+            userRepository.findAllById(userIds).forEach(user -> byId.put(user.getId(), user));
+            for (UUID id : userIds) {
+                AuthUser user = byId.get(id);
+                if (user != null) candidates.putIfAbsent(id, user);
+            }
+        }
+        return visibleSummaries(viewerId, List.copyOf(candidates.values())).stream().limit(10).toList();
+    }
+
+    private List<UserSummaryDto> visibleSummaries(UUID viewerId, List<AuthUser> users) {
+        if (users.isEmpty()) return Collections.emptyList();
         List<UUID> nonStandardUserIds = userRoleRepository.findNonStandardRoleUserIds();
         Set<UUID> excludedIds = new HashSet<>(nonStandardUserIds);
 

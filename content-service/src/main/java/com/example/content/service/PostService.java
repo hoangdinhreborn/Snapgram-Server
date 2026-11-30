@@ -37,7 +37,6 @@ public class PostService {
 
     private static final String TOPIC_POST_CREATED = "content.post-created";
     private static final String TOPIC_POST_UPDATED = "content.post-updated";
-    private static final String TOPIC_MENTION = "mention.events";
     private static final String CACHE_POST = "posts";
     private static final int MAX_MEDIA_ITEMS = 10;
 
@@ -46,7 +45,6 @@ public class PostService {
     private final FollowRepository followRepository;
     private final MuteRepository muteRepository;
     private final CloseFriendRepository closeFriendRepository;
-    private final UserPrivacyViewRepository userPrivacyViewRepository;
     private final HashtagRepository hashtagRepository;
     private final PostHashtagRepository postHashtagRepository;
     private final PostMentionRepository postMentionRepository;
@@ -55,6 +53,8 @@ public class PostService {
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final com.example.content.client.RecommenderClient recommenderClient;
     private final com.example.content.client.AuthServiceClient authServiceClient;
+    private final MentionService mentionService;
+    private final NotificationEventPublisher notificationEventPublisher;
 
     @Transactional
     public PostResponse createPost(UUID authorId, CreatePostRequest request) {
@@ -141,55 +141,19 @@ public class PostService {
         Set<String> tagSet = extractHashtagsFromCaption(request.getCaption());
         if (request.getHashtags() != null) {
             for (String tag : request.getHashtags()) {
-                String normalized = tag.toLowerCase().replaceAll("[^a-z0-9_]", "");
-                if (!normalized.isBlank()) tagSet.add(normalized);
+                if (tag == null) continue;
+                String normalized = tag.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "");
+                if (!normalized.isBlank() && normalized.length() <= 100) tagSet.add(normalized);
             }
         }
+        tagSet.forEach(tag -> addPostHashtag(saved.getId(), tag));
+        List<String> hashtags = List.copyOf(tagSet);
 
-        List<String> hashtags = new ArrayList<>();
-        for (String normalized : tagSet) {
-            Hashtag hashtag = hashtagRepository.findByTagIgnoreCase(normalized)
-                    .orElseGet(() -> {
-                        Hashtag h = new Hashtag();
-                        h.setTag(normalized);
-                        return hashtagRepository.save(h);
-                    });
-            hashtagRepository.incrementPostCount(hashtag.getId());
-            PostHashtag ph = new PostHashtag();
-            PostHashtag.PostHashtagId phId = new PostHashtag.PostHashtagId();
-            phId.setPostId(saved.getId());
-            phId.setHashtagId(hashtag.getId());
-            ph.setId(phId);
-            postHashtagRepository.save(ph);
-            hashtags.add(normalized);
-        }
-
-        // 6. Handle mentions
-        List<String> mentionedIds = new ArrayList<>();
-        if (request.getMentionedUserIds() != null) {
-            for (UUID mentionedId : request.getMentionedUserIds()) {
-                PostMention.PostMentionId pmId = new PostMention.PostMentionId();
-                pmId.setPostId(saved.getId());
-                pmId.setMentionedUserId(mentionedId);
-                PostMention pm = new PostMention();
-                pm.setId(pmId);
-                postMentionRepository.save(pm);
-                mentionedIds.add(mentionedId.toString());
-
-                // Publish mention event
-                try {
-                    kafkaTemplate.send(TOPIC_MENTION, mentionedId.toString(), MentionEvent.builder()
-                            .eventId(EventIds.stableFor(TOPIC_MENTION, saved.getId().toString(), mentionedId.toString()))
-                            .mentionedUserId(mentionedId.toString())
-                            .postId(saved.getId().toString())
-                            .authorId(authorId.toString())
-                            .createdAt(saved.getCreatedAt())
-                            .build());
-                } catch (Exception e) {
-                    log.warn("Failed to send mention event: {}", e.getMessage());
-                }
-            }
-        }
+        // 6. Merge the explicit selections with exact usernames resolved from the caption.
+        List<UUID> resolved = mentionService.resolve(saved, authorId, saved.getCaption(), request.getMentionedUserIds())
+                .orElseGet(List::of);
+        resolved.forEach(id -> addPostMention(saved, id, saved.getCreatedAt()));
+        List<String> mentionedIds = resolved.stream().map(UUID::toString).toList();
 
         // 7. Publish post-created event
         try {
@@ -252,14 +216,16 @@ public class PostService {
     @CacheEvict(value = CACHE_POST, allEntries = true)
     @Transactional
     public PostResponse updatePost(UUID postId, UUID authorId, UpdatePostRequest request) {
-        Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
+        Post post = postRepository.findForUpdate(postId, PostStatus.DELETED)
                 .orElseThrow(() -> new ContentNotFoundException("Post not found"));
 
         if (!post.getAuthorId().equals(authorId)) {
             throw new AccessDeniedException("You cannot edit this post");
         }
 
-        if (request.getCaption() != null) post.setCaption(request.getCaption());
+        String previousCaption = post.getCaption();
+        boolean captionChanged = request.getCaption() != null && !Objects.equals(previousCaption, request.getCaption());
+        if (captionChanged) post.setCaption(request.getCaption());
         if (request.getTags() != null) post.setTags(request.getTags());
         if (request.getVisibility() != null) {
             post.setVisibility(Visibility.parse(request.getVisibility()));
@@ -267,6 +233,9 @@ public class PostService {
         post.setEditedAt(Instant.now());
         post.setEditCount(post.getEditCount() + 1);
         Post saved = postRepository.save(post);
+        List<String> hashtags = captionChanged
+                ? syncCaptionHashtags(postId, previousCaption, saved.getCaption()) : getPostHashtags(postId);
+        List<String> mentions = captionChanged ? syncCaptionMentions(saved) : getPostMentions(postId);
 
         try {
             kafkaTemplate.send(TOPIC_POST_UPDATED, saved.getId().toString(), PostUpdatedEvent.builder()
@@ -285,13 +254,13 @@ public class PostService {
                 .toList();
 
         com.example.content.client.AuthServiceClient.UserSummary author = authServiceClient.getUserSummary(authorId);
-        return toResponse(saved, getPostHashtags(postId), getPostMentions(postId), mediaItems, false, author);
+        return toResponse(saved, hashtags, mentions, mediaItems, false, author);
     }
 
     @CacheEvict(value = CACHE_POST, allEntries = true)
     @Transactional
     public void deletePost(UUID postId, UUID authorId) {
-        Post post = postRepository.findByIdAndStatusNot(postId, PostStatus.DELETED)
+        Post post = postRepository.findForUpdate(postId, PostStatus.DELETED)
                 .orElseThrow(() -> new ContentNotFoundException("Post not found"));
 
         if (!post.getAuthorId().equals(authorId)) {
@@ -582,17 +551,81 @@ public class PostService {
         return List.of(Visibility.PUBLIC);
     }
 
+    private void addPostMention(Post post, UUID mentionedId, Instant createdAt) {
+        PostMention.PostMentionId id = new PostMention.PostMentionId();
+        id.setPostId(post.getId());
+        id.setMentionedUserId(mentionedId);
+        PostMention relation = new PostMention();
+        relation.setId(id);
+        postMentionRepository.save(relation);
+        notificationEventPublisher.mention(post.getId(), null, post.getAuthorId(), mentionedId, createdAt);
+    }
+
+    private List<String> syncCaptionMentions(Post post) {
+        List<PostMention> existing = postMentionRepository.findByIdPostId(post.getId());
+        Optional<List<UUID>> resolution = mentionService.resolve(post, post.getAuthorId(), post.getCaption(), List.of());
+        if (resolution.isEmpty()) {
+            return existing.stream().map(pm -> pm.getId().getMentionedUserId().toString()).toList();
+        }
+        Set<UUID> desired = new LinkedHashSet<>(resolution.get());
+        Set<UUID> previous = new HashSet<>();
+        for (PostMention relation : existing) {
+            UUID recipient = relation.getId().getMentionedUserId();
+            previous.add(recipient);
+            if (!desired.contains(recipient)) postMentionRepository.delete(relation);
+        }
+        for (UUID recipient : desired) {
+            if (!previous.contains(recipient)) addPostMention(post, recipient, post.getEditedAt());
+        }
+        return desired.stream().map(UUID::toString).toList();
+    }
+
     private Set<String> extractHashtagsFromCaption(String caption) {
-        if (caption == null || caption.isBlank()) return new HashSet<>();
-        Set<String> tags = new HashSet<>();
+        Set<String> tags = new LinkedHashSet<>();
+        if (caption == null || caption.isBlank()) return tags;
         Matcher matcher = HASHTAG_REGEX.matcher(caption);
         while (matcher.find()) {
-            String tag = matcher.group(1).toLowerCase().replaceAll("[^a-z0-9_]", "");
-            if (!tag.isBlank()) {
-                tags.add(tag);
-            }
+            String tag = matcher.group(1);
+            if (tag.length() <= 100) tags.add(tag.toLowerCase(Locale.ROOT));
         }
         return tags;
+    }
+
+    private void addPostHashtag(UUID postId, String normalized) {
+        Hashtag hashtag = hashtagRepository.findByTagIgnoreCase(normalized)
+                .orElseGet(() -> {
+                    Hashtag created = new Hashtag();
+                    created.setTag(normalized);
+                    return hashtagRepository.save(created);
+                });
+        PostHashtag.PostHashtagId id = new PostHashtag.PostHashtagId();
+        id.setPostId(postId);
+        id.setHashtagId(hashtag.getId());
+        PostHashtag relation = new PostHashtag();
+        relation.setId(id);
+        postHashtagRepository.save(relation);
+        hashtagRepository.incrementPostCount(hashtag.getId());
+    }
+
+    private List<String> syncCaptionHashtags(UUID postId, String previousCaption, String caption) {
+        Set<String> previousCaptionTags = extractHashtagsFromCaption(previousCaption);
+        Set<String> desired = extractHashtagsFromCaption(caption);
+        List<PostHashtag> existing = postHashtagRepository.findByIdPostId(postId);
+        List<UUID> ids = existing.stream().map(ph -> ph.getId().getHashtagId()).toList();
+        Map<UUID, String> names = ids.isEmpty() ? Map.of() : hashtagRepository.findAllById(ids).stream()
+                .collect(Collectors.toMap(Hashtag::getId, h -> h.getTag().toLowerCase(Locale.ROOT)));
+        Set<String> retained = new HashSet<>();
+        for (PostHashtag relation : existing) {
+            UUID tagId = relation.getId().getHashtagId();
+            String name = names.get(tagId);
+            // Tags only supplied through the legacy create DTO are not caption edits.
+            if (name != null && !previousCaptionTags.contains(name)) desired.add(name);
+            if (desired.contains(name) && retained.add(name)) continue;
+            postHashtagRepository.delete(relation);
+            hashtagRepository.decrementPostCount(tagId);
+        }
+        desired.stream().filter(tag -> !retained.contains(tag)).forEach(tag -> addPostHashtag(postId, tag));
+        return List.copyOf(desired);
     }
 
     private List<String> getPostHashtags(UUID postId) {

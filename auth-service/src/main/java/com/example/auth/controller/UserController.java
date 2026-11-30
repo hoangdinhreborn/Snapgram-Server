@@ -77,6 +77,12 @@ public class UserController {
         return ResponseEntity.ok(userService.getUsersSummaryBatch(optionalCurrentUserId(), request.getUserIds()));
     }
 
+    @PostMapping("/internal/resolve-mentions")
+    public ResponseEntity<java.util.List<UserSummaryDto>> resolveMentions(
+            @Valid @RequestBody ResolveMentionsRequest request) {
+        return ResponseEntity.ok(userService.resolveMentions(request.viewerId(), request.usernames(), request.userIds()));
+    }
+
     /** GET /api/users/internal/is-blocked?userA=...&userB=... */
     @GetMapping("/internal/is-blocked")
     public ResponseEntity<Boolean> isMutuallyBlocked(

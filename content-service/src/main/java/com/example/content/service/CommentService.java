@@ -17,7 +17,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -37,7 +36,8 @@ public class CommentService {
     private final CommentLikeRepository commentLikeRepository;
     private final PostRepository postRepository;
     private final com.example.content.client.AuthServiceClient authServiceClient;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final MentionService mentionService;
+    private final NotificationEventPublisher notificationEventPublisher;
 
     @Transactional
     public CommentResponse createComment(UUID postId, UUID authorId, CreateCommentRequest request) {
@@ -82,68 +82,34 @@ public class CommentService {
 
         postRepository.incrementCommentCount(postId);
 
-        publishCommentEvent(saved, post, authorId);
-        publishReplyEvent(saved, post, repliedToAuthorId, authorId);
+        List<UUID> mentioned = mentionService.resolve(post, authorId, saved.getContent(), List.of())
+                .orElseGet(List::of);
+        for (UUID recipient : mentioned) {
+            notificationEventPublisher.mention(postId, saved.getId(), authorId, recipient, saved.getCreatedAt());
+        }
+        UUID postAuthorId = post.getAuthorId();
+        if (postAuthorId != null && !postAuthorId.equals(authorId) && !mentioned.contains(postAuthorId)) {
+            publishInteraction(saved, postAuthorId, "COMMENT", saved.getId().toString());
+        }
+        if (repliedToAuthorId != null && !repliedToAuthorId.equals(authorId) && !repliedToAuthorId.equals(postAuthorId)
+                && !mentioned.contains(repliedToAuthorId) && mentionService.canNotifyReplyAuthor(post, repliedToAuthorId)) {
+            publishInteraction(saved, repliedToAuthorId, "REPLY", replyEventId(saved.getId()));
+        }
 
         com.example.content.client.AuthServiceClient.UserSummary author = authServiceClient.getUserSummary(authorId);
         return toResponse(saved, false, author);
     }
 
-    /** Publish COMMENT interaction event so notification-service can notify the post author. */
-    private void publishCommentEvent(Comment comment, Post post, UUID authorId) {
-        if (post.getAuthorId() == null || post.getAuthorId().equals(authorId)) {
-            return; // Do not notify yourself
-        }
-        try {
-            kafkaTemplate.send(TOPIC_INTERACTION, post.getId().toString(), ContentInteractionEvent.builder()
-                    .eventId(comment.getId().toString())
-                    .userId(authorId.toString())
-                    .targetUserId(post.getAuthorId().toString())
-                    .postId(post.getId().toString())
-                    .type("COMMENT")
-                    .createdAt(Instant.now())
-                    .build())
-                    .whenComplete((result, ex) -> {
-                        if (ex != null) {
-                            log.warn("Failed to publish comment interaction event: {}", ex.getMessage());
-                        }
-                    });
-        } catch (Exception e) {
-            log.warn("Failed to dispatch comment interaction event: {}", e.getMessage());
-        }
-    }
-
-    /**
-     * Publish a REPLY interaction event so the author of the comment being replied to
-     * also gets notified (previously only the post author was notified).
-     */
-    private void publishReplyEvent(Comment comment, Post post, UUID repliedToAuthorId, UUID authorId) {
-        if (repliedToAuthorId == null) {
-            return; // Not a reply
-        }
-        if (repliedToAuthorId.equals(authorId)) {
-            return; // Replying to yourself
-        }
-        if (post.getAuthorId() != null && repliedToAuthorId.equals(post.getAuthorId())) {
-            return; // Post author already notified via the COMMENT event
-        }
-        try {
-            kafkaTemplate.send(TOPIC_INTERACTION, post.getId().toString(), ContentInteractionEvent.builder()
-                    .eventId(replyEventId(comment.getId()))
-                    .userId(authorId.toString())
-                    .targetUserId(repliedToAuthorId.toString())
-                    .postId(post.getId().toString())
-                    .type("REPLY")
-                    .createdAt(Instant.now())
-                    .build())
-                    .whenComplete((result, ex) -> {
-                        if (ex != null) {
-                            log.warn("Failed to publish reply interaction event: {}", ex.getMessage());
-                        }
-                    });
-        } catch (Exception e) {
-            log.warn("Failed to dispatch reply interaction event: {}", e.getMessage());
-        }
+    private void publishInteraction(Comment comment, UUID targetUserId, String type, String eventId) {
+        String postId = comment.getPost().getId().toString();
+        notificationEventPublisher.publish(TOPIC_INTERACTION, postId, ContentInteractionEvent.builder()
+                .eventId(eventId)
+                .userId(comment.getAuthorId().toString())
+                .targetUserId(targetUserId.toString())
+                .postId(postId)
+                .type(type)
+                .createdAt(comment.getCreatedAt())
+                .build());
     }
 
     /** Stable, distinct-from-commentId event id so reply notifications stay idempotent. */
