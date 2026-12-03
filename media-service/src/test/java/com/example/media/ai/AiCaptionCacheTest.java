@@ -1,10 +1,12 @@
 package com.example.media.ai;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -14,6 +16,7 @@ import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
@@ -27,12 +30,13 @@ class AiCaptionCacheTest {
     private ValueOperations<String, String> valueOperations;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private AiCaptionCache captionCache;
-
-    @BeforeEach
-    void setUp() {
+    private AiCaptionCache cacheWithRedis() {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
-        captionCache = new AiCaptionCache(redisTemplate, objectMapper);
+        return captionCache();
+    }
+
+    private AiCaptionCache captionCache() {
+        return new AiCaptionCache(redisTemplate, objectMapper);
     }
 
     @Test
@@ -41,7 +45,7 @@ class AiCaptionCacheTest {
         String sha256 = "dummy_sha256_hash";
         when(valueOperations.get("ai-caption:cache:" + sha256 + ":FRIENDLY:IMAGE")).thenReturn(null);
 
-        CaptionSuggestion result = captionCache.get(sha256, CaptionTone.FRIENDLY, MediaVisualType.IMAGE);
+        CaptionSuggestion result = cacheWithRedis().get(sha256, CaptionTone.FRIENDLY, MediaVisualType.IMAGE);
 
         assertThat(result).isNull();
     }
@@ -59,7 +63,7 @@ class AiCaptionCacheTest {
                 """;
         when(valueOperations.get("ai-caption:cache:" + sha256 + ":FUNNY:VIDEO")).thenReturn(json);
 
-        CaptionSuggestion result = captionCache.get(sha256, CaptionTone.FUNNY, MediaVisualType.VIDEO);
+        CaptionSuggestion result = cacheWithRedis().get(sha256, CaptionTone.FUNNY, MediaVisualType.VIDEO);
 
         assertThat(result).isNotNull();
         assertThat(result.captions()).containsExactly("Caption 1", "Caption 2", "Caption 3");
@@ -77,12 +81,62 @@ class AiCaptionCacheTest {
                 "Alt text A"
         );
 
-        captionCache.put(sha256, CaptionTone.SHORT, MediaVisualType.IMAGE, suggestion);
+        cacheWithRedis().put(sha256, CaptionTone.SHORT, MediaVisualType.IMAGE, suggestion);
 
         verify(valueOperations).set(
                 eq("ai-caption:cache:" + sha256 + ":SHORT:IMAGE"),
                 contains("Caption A"),
                 eq(Duration.ofHours(24))
         );
+    }
+
+
+    @ParameterizedTest
+    @ValueSource(strings = {"   ", "{ malformed json"})
+    void treatsBlankOrMalformedEntriesAsCacheMisses(String payload) {
+        when(valueOperations.get("ai-caption:cache:hash:FRIENDLY:IMAGE")).thenReturn(payload);
+
+        assertThat(cacheWithRedis().get("hash", CaptionTone.FRIENDLY, MediaVisualType.IMAGE)).isNull();
+    }
+
+    @Test
+    void treatsRedisReadFailureAsCacheMiss() {
+        when(valueOperations.get("ai-caption:cache:hash:FRIENDLY:IMAGE"))
+                .thenThrow(new IllegalStateException("read failed"));
+
+        assertThat(cacheWithRedis().get("hash", CaptionTone.FRIENDLY, MediaVisualType.IMAGE)).isNull();
+    }
+
+    @Test
+    void keepsSuggestionAvailableToCallerWhenRedisWriteFails() {
+        var suggestion = new CaptionSuggestion(List.of("Caption"), List.of("#tag"), "Alt text");
+        doThrow(new IllegalStateException("write failed")).when(valueOperations)
+                .set(eq("ai-caption:cache:hash:FRIENDLY:IMAGE"), anyString(), eq(Duration.ofHours(24)));
+
+        var cache = cacheWithRedis();
+        assertThatCode(() -> cache.put("hash", CaptionTone.FRIENDLY, MediaVisualType.IMAGE, suggestion))
+                .doesNotThrowAnyException();
+        verify(valueOperations)
+                .set(eq("ai-caption:cache:hash:FRIENDLY:IMAGE"), anyString(), eq(Duration.ofHours(24)));
+    }
+
+    @Test
+    void ignoresMissingSuggestionWithoutAccessingRedis() {
+        captionCache().put("hash", CaptionTone.FRIENDLY, MediaVisualType.IMAGE, null);
+
+        verifyNoInteractions(redisTemplate, valueOperations);
+    }
+
+    @Test
+    void doesNotWriteToRedisWhenSerializationFails() throws JsonProcessingException {
+        var suggestion = new CaptionSuggestion(List.of("Caption"), List.of(), "Alt text");
+        ObjectMapper failingMapper = mock(ObjectMapper.class);
+        when(failingMapper.writeValueAsString(suggestion))
+                .thenThrow(new JsonProcessingException("serialization failed") {});
+        var cache = new AiCaptionCache(redisTemplate, failingMapper);
+
+        assertThatCode(() -> cache.put("hash", CaptionTone.FRIENDLY, MediaVisualType.IMAGE, suggestion))
+                .doesNotThrowAnyException();
+        verifyNoInteractions(redisTemplate, valueOperations);
     }
 }
