@@ -22,10 +22,11 @@ public final class UserSpecifications {
             if (q != null && !q.isBlank()) {
                 String trimmed = q.trim();
                 if (trimmed.length() >= 2) {
-                    String pattern = "%" + trimmed.toLowerCase(Locale.ROOT) + "%";
-                    Predicate usernameMatch = cb.like(cb.lower(root.get("username")), pattern);
-                    Predicate emailMatch = cb.like(cb.lower(root.get("email")), pattern);
-                    Predicate displayNameMatch = cb.like(cb.lower(root.get("displayName")), pattern);
+                    String pattern = "%" + trimmed.toLowerCase(Locale.ROOT)
+                            .replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+                    Predicate usernameMatch = cb.like(cb.lower(root.get("username")), pattern, '!');
+                    Predicate emailMatch = cb.like(cb.lower(root.get("email")), pattern, '!');
+                    Predicate displayNameMatch = cb.like(cb.lower(root.get("displayName")), pattern, '!');
                     predicates.add(cb.or(usernameMatch, emailMatch, displayNameMatch));
                 }
             }

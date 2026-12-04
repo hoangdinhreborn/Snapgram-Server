@@ -10,6 +10,8 @@ import com.example.content.entity.SupportTicketPriority;
 import com.example.content.entity.SupportTicketStatus;
 import com.example.content.exception.ContentNotFoundException;
 import com.example.content.repository.SupportTicketRepository;
+import com.example.content.util.SearchPatterns;
+import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -21,6 +23,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.UUID;
 
 @Service
@@ -84,13 +87,28 @@ public class SupportTicketService {
      */
     @Transactional(readOnly = true)
     public Page<SupportTicketResponse> getAdminTickets(
+            String q,
             SupportTicketStatus status,
             SupportTicketCategory category,
             SupportTicketPriority priority,
             Pageable pageable
     ) {
+        String term = q == null ? "" : q.strip();
         Specification<SupportTicket> spec = (root, query, cb) -> {
-            var predicates = new java.util.ArrayList<jakarta.persistence.criteria.Predicate>();
+            var predicates = new ArrayList<Predicate>();
+            if (!term.isEmpty()) {
+                String pattern = "%" + SearchPatterns.escapeLike(term) + "%";
+                String idPrefix = term.startsWith("#") ? term.substring(1) : term;
+                Predicate textMatches = cb.or(
+                        cb.like(cb.lower(root.get("subject")), pattern, '!'),
+                        cb.like(cb.lower(root.get("description")), pattern, '!')
+                );
+                if (idPrefix.matches("(?i)[a-f0-9-]{2,36}")) {
+                    textMatches = cb.or(textMatches,
+                            cb.like(root.get("id").cast(String.class), SearchPatterns.escapeLike(idPrefix) + "%", '!'));
+                }
+                predicates.add(textMatches);
+            }
             if (status != null) {
                 predicates.add(cb.equal(root.get("status"), status));
             }
@@ -100,7 +118,7 @@ public class SupportTicketService {
             if (priority != null) {
                 predicates.add(cb.equal(root.get("priority"), priority));
             }
-            return cb.and(predicates.toArray(new jakarta.persistence.criteria.Predicate[0]));
+            return cb.and(predicates.toArray(Predicate[]::new));
         };
 
         Pageable sortedPageable = PageRequest.of(

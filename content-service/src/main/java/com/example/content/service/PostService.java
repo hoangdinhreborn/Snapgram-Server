@@ -12,6 +12,7 @@ import com.example.content.entity.*;
 import com.example.content.event.*;
 import com.example.content.exception.*;
 import com.example.content.repository.*;
+import com.example.content.util.SearchPatterns;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
@@ -500,6 +501,18 @@ public class PostService {
             }
             return res;
         });
+    }
+
+    @Transactional(readOnly = true)
+    public Page<PostResponse> searchAdminPosts(String q, Pageable pageable) {
+        String term = q.strip();
+        if (term.length() < 2) {
+            return Page.empty(pageable);
+        }
+        String pattern = "%" + SearchPatterns.escapeLike(term) + "%";
+        Page<Post> posts = postRepository.searchPosts(
+                PostStatus.PUBLISHED, Visibility.PUBLIC, pattern, term.toLowerCase(Locale.ROOT), pageable);
+        return enrichPageWithMedia(posts, null);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
