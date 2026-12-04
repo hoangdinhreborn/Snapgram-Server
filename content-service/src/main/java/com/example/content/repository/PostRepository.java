@@ -30,6 +30,23 @@ public interface PostRepository extends JpaRepository<Post, UUID> {
 
     Page<Post> findByStatusAndVisibilityOrderByCreatedAtDesc(PostStatus status, Visibility visibility, Pageable pageable);
 
+    @Query("""
+            SELECT p FROM Post p
+            WHERE p.status = :status AND p.visibility = :visibility
+              AND NOT EXISTS (
+                  SELECT 1 FROM UserPrivacyView u WHERE u.userId = p.authorId AND u.isPrivate = true
+              )
+              AND (LOWER(p.caption) LIKE :pattern ESCAPE '!'
+                   OR LOWER(p.tags) LIKE :pattern ESCAPE '!'
+                   OR CAST(p.id AS string) = :term)
+            ORDER BY p.createdAt DESC, p.id DESC
+            """)
+    Page<Post> searchPosts(@Param("status") PostStatus status,
+                           @Param("visibility") Visibility visibility,
+                           @Param("pattern") String pattern,
+                           @Param("term") String term,
+                           Pageable pageable);
+
     /** Danh sách Reels/Video công khai, mới nhất trước — dùng cho tab Reels có phân trang. */
     @Query("""
             SELECT p FROM Post p

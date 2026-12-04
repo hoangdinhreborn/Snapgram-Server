@@ -25,13 +25,14 @@ public class AdminSupportTicketController {
 
     @GetMapping
     public ResponseEntity<Page<SupportTicketResponse>> getTickets(
+            @RequestParam(required = false) String q,
             @RequestParam(required = false) SupportTicketStatus status,
             @RequestParam(required = false) SupportTicketCategory category,
             @RequestParam(required = false) SupportTicketPriority priority,
             Pageable pageable
     ) {
         UserContext.requirePermission("SUPPORT:TICKET_READ");
-        return ResponseEntity.ok(ticketService.getAdminTickets(status, category, priority, pageable));
+        return ResponseEntity.ok(ticketService.getAdminTickets(q, status, category, priority, pageable));
     }
 
     @GetMapping("/{id}")
